@@ -110,6 +110,8 @@ float iob = NAN, cob = NAN;
 int      lastHttpCode = 0;
 uint32_t lastPollMs = 0, lastFullMs = 0, lastOkMs = 0;
 bool     everPolled = false;
+uint32_t lastNewReadingMs = 0;   // millis() when the newest reading last changed
+uint32_t dataWaitStartMs = 0;    // millis() when we started waiting for a first reading
 bool     needRedraw = true;
 uint32_t lastDrawMs = 0;
 int      screen = 0;           // 0 = now, 1 = 24h, 2 = info
@@ -160,12 +162,19 @@ String fmtDelta(int d) {
 
 const char* unitName() { return cfg.mmol ? "mmol/L" : "mg/dL"; }
 
-// Accepts "3.9" (mmol) or "70" (mg/dL) - anything under 35 is treated as mmol.
+// Reads an alarm level typed as mmol/L (2.0-25.0) or mg/dL (36-450); the two
+// ranges don't overlap, so this also copes with a units change on the same form.
+// Anything else (e.g. "30", "0.5", "600") is ignored and the old level kept, so
+// a typo can't switch an alarm off or make it fire on every reading.
+bool bgRejected = false;
 int parseBg(const String& s, int def) {
-  float v = s.toFloat();
-  if (v <= 0) return def;
-  if (v < 35) return (int)lroundf(v * MMOL);
-  return (int)lroundf(v);
+  String t = s; t.trim();
+  if (t.isEmpty()) return def;
+  float v = t.toFloat();
+  if (v >= 2.0f && v <= 25.0f) return (int)lroundf(v * MMOL);
+  if (v >= 36 && v <= 450)     return (int)lroundf(v);
+  bgRejected = true;
+  return def;
 }
 
 uint16_t colourFor(int sgv) {
@@ -386,6 +395,7 @@ void readParams() {
   String units = String(pUnits->getValue()); units.toLowerCase();
   String snd = String(pSound->getValue()); snd.toLowerCase();
 
+  if (u != cfg.url) dataWaitStartMs = millis();
   cfg.url = u;
   cfg.secret = s;
   cfg.mmol = !units.startsWith("mg");
@@ -511,7 +521,9 @@ int nsGet(String path, JsonDocument& doc, JsonDocument& filter) {
   WiFiClientSecure secure;
   WiFiClient plain;
   HTTPClient http;
-  http.setTimeout(15000);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  secure.setHandshakeTimeout(HTTP_TIMEOUT_MS / 1000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   bool ok;
@@ -569,13 +581,13 @@ void pruneOld() {
   if (drop) { memmove(hist, hist + drop, sizeof(Reading) * (histCount - drop)); histCount -= drop; }
 }
 
-// One request for up to `count` readings, newer than `after` and/or older than `before` (epoch s, 0 = none).
+// One request for up to `count` readings, newer than `after` and/or older than `olderThan` (epoch s, 0 = none).
 // Returns readings received, or -1 on error.
-int fetchPage(int count, uint32_t after, uint32_t before, uint32_t& oldest) {
+int fetchPage(int count, uint32_t after, uint32_t olderThan, uint32_t& oldest) {
   String path = "/api/v1/entries/sgv.json?count=" + String(count);
   char buf[24];
   if (after)  { snprintf(buf, sizeof(buf), "%llu", (unsigned long long)after * 1000ULL);  path += "&find%5Bdate%5D%5B%24gt%5D="; path += buf; }
-  if (before) { snprintf(buf, sizeof(buf), "%llu", (unsigned long long)before * 1000ULL); path += "&find%5Bdate%5D%5B%24lt%5D="; path += buf; }
+  if (olderThan) { snprintf(buf, sizeof(buf), "%llu", (unsigned long long)olderThan * 1000ULL); path += "&find%5Bdate%5D%5B%24lt%5D="; path += buf; }
 
   JsonDocument filter;
   filter[0]["sgv"] = true;
@@ -603,29 +615,70 @@ int fetchPage(int count, uint32_t after, uint32_t before, uint32_t& oldest) {
   return n;
 }
 
-bool fetchEntries(bool full) {
-  uint32_t oldest;
-  int before = histCount;
-  if (!full && histCount) {
-    // just the new readings since the last one we have
-    if (fetchPage(30, hist[histCount - 1].t, 0, oldest) < 0) return false;
-  } else {
-    // last 24 hours, in small pages of 6 hours so the replies stay small
-    const int PAGE = 72;
-    uint32_t cursor = 0;
-    uint32_t cutoff = timeValid() ? nowEpoch() - 24 * 3600 : 0;
-    for (int page = 0; page < 5; page++) {
-      int n = fetchPage(PAGE, 0, cursor, oldest);
-      if (n < 0) { if (page == 0) return false; break; }
-      if (n < PAGE || oldest == 0xFFFFFFFF || oldest <= cutoff) break;
-      cursor = oldest;
-    }
-    lastHttpCode = 200;
-  }
+void fetchIobCob();
+
+// ---- Fetching runs one request per loop() pass, so touch, sound and alarms
+//      keep running between requests during the 24-hour refresh.
+struct FetchJob {
+  bool     running = false;
+  bool     full = false;
+  bool     entriesDone = false;
+  bool     anyOk = false, allOk = true;
+  int      page = 0;
+  uint32_t newestBefore = 0;
+  uint32_t cursor = 0, cutoff = 0;
+} job;
+
+void startFetch(bool full) {
+  job = FetchJob();
+  job.running = true;
+  job.full = full || histCount == 0;
+  job.newestBefore = histCount ? hist[histCount - 1].t : 0;
+  job.cutoff = timeValid() ? nowEpoch() - 24 * 3600 : 0;
+}
+
+void finishEntries() {
+  if (!job.anyOk) return;                     // nothing arrived: lastHttpCode/lastError hold the failure
   pruneOld();
   lastOkMs = millis();
-  lastError = "OK";
-  return histCount != before || full;
+  uint32_t newest = histCount ? hist[histCount - 1].t : 0;
+  if (newest != job.newestBefore) lastNewReadingMs = millis();
+  if (job.allOk) {
+    lastError = "OK";
+    if (job.full) lastFullMs = millis();
+  }
+  // If only some pages arrived, lastHttpCode keeps the failing code so the
+  // error shows, and the full refresh is tried again at the next poll.
+}
+
+// Does one request. Returns true when the whole job is finished.
+bool fetchStep() {
+  if (!job.entriesDone) {
+    uint32_t oldest;
+    if (!job.full && histCount) {
+      // just the new readings since the last one we have
+      int n = fetchPage(30, hist[histCount - 1].t, 0, oldest);
+      if (n < 0) job.allOk = false; else job.anyOk = true;
+      job.entriesDone = true;
+    } else {
+      // last 24 hours, in small pages of 6 hours so the replies stay small
+      const int PAGE = 72;
+      int n = fetchPage(PAGE, 0, job.cursor, oldest);
+      if (n < 0) {
+        job.allOk = false;
+        job.entriesDone = true;
+      } else {
+        job.anyOk = true;
+        if (n < PAGE || oldest == 0xFFFFFFFF || oldest <= job.cutoff || ++job.page >= 5) job.entriesDone = true;
+        else job.cursor = oldest;
+      }
+    }
+    if (job.entriesDone) { finishEntries(); needRedraw = true; }
+    return false;
+  }
+  if (job.anyOk) fetchIobCob();               // skip the optional extra request if the site is failing
+  job.running = false;
+  return true;
 }
 
 void fetchIobCob() {
@@ -882,6 +935,7 @@ void drawNowScreen() {
       tft.drawString("(code " + String(lastHttpCode) + ")", SCREEN_W / 2, 160, 2);
     }
     tft.setTextDatum(TL_DATUM);
+    if (alarmActive) drawStatusLine();          // "NO DATA - tap to snooze"
     return;
   }
 
@@ -912,7 +966,7 @@ void draw24hScreen() {
   drawHeader();
 
   // stats over last 24h
-  uint32_t tStart = (timeValid() ? nowEpoch() : 0) - 24 * 3600;
+  uint32_t tStart = timeValid() ? nowEpoch() - 24 * 3600 : 0;
   int n = 0, inR = 0, lo = 0, hi = 0; long sum = 0;
   for (int i = 0; i < histCount; i++) {
     if (hist[i].t < tStart) continue;
@@ -1002,9 +1056,14 @@ void drawAlarmBorder(bool on) {
 // ---------------------------------------------------------------------------
 AlarmLvl computeLevel() {
   const Reading* r = latest();
-  if (!r || cfg.url.isEmpty()) return AL_NONE;
+  if (cfg.url.isEmpty()) return AL_NONE;
+  const uint32_t staleMs = STALE_MINUTES * 60000UL;
+  // never had a reading (wrong address, bad token, site down): same as stale data
+  if (!r) return elapsed(dataWaitStartMs, staleMs) ? AL_STALE : AL_NONE;
   int age = ageMinutes();
   if (age >= STALE_MINUTES) return AL_STALE;
+  // no clock yet: judge staleness by how long since the newest reading changed
+  if (age < 0 && elapsed(lastNewReadingMs, staleMs)) return AL_STALE;
   if (r->sgv <= cfg.urgentLow)  return AL_URGENT_LOW;
   if (r->sgv >= cfg.urgentHigh) return AL_URGENT_HIGH;
   if (r->sgv < cfg.low)         return AL_LOW;
@@ -1423,13 +1482,14 @@ void handleSave() {
   if (!authed()) return;
   if (server.hasArg("url")) {
     String u = normaliseUrl(server.arg("url"));
-    if (u != cfg.url) { cfg.url = u; histCount = 0; }
+    if (u != cfg.url) { cfg.url = u; histCount = 0; dataWaitStartMs = millis(); job.running = false; }
   }
   String s = server.arg("secret"); s.trim();
   if (server.hasArg("clearsecret")) cfg.secret = "";
   else if (s.length()) cfg.secret = s;
 
   cfg.mmol = server.arg("units") != "mgdl";
+  bgRejected = false;
   cfg.urgentLow  = parseBg(server.arg("ulow"), cfg.urgentLow);
   cfg.low        = parseBg(server.arg("low"), cfg.low);
   cfg.high       = parseBg(server.arg("high"), cfg.high);
@@ -1451,7 +1511,9 @@ void handleSave() {
   saveSettings();
   lastPollMs = 0;               // fetch straight away with the new settings
   needRedraw = true;
-  sendPage("Saved.");
+  sendPage(bgRejected ? String("Saved, but an alarm level didn't make sense for ") + unitName() +
+                        " and was left as it was. Check the alarm levels."
+                      : String("Saved."));
 }
 
 void handleStatus() {
@@ -1478,8 +1540,8 @@ void handleVpn() {
   v = server.arg("wgpriv"); v.trim(); if (v.length()) cfg.wgPriv = v;
   v = server.arg("wgaddr"); v.trim(); if (v.length()) cfg.wgAddr = v;
   v = server.arg("wggw");   v.trim(); if (v.length()) cfg.wgGw = v;
-  v = server.arg("wgpub");  v.trim(); cfg.wgPeerPub = v;
-  v = server.arg("wghost"); v.trim(); cfg.wgHost = v;
+  v = server.arg("wgpub");  v.trim(); if (v.length()) cfg.wgPeerPub = v;
+  v = server.arg("wghost"); v.trim(); if (v.length()) cfg.wgHost = v;
   if (server.arg("wgport").toInt() > 0) cfg.wgPort = server.arg("wgport").toInt();
   String conf = server.arg("wgconf"); conf.trim();
   if (conf.length()) parseWgConfig(conf);
@@ -1641,7 +1703,12 @@ void mapTouch(int rx, int ry, int& x, int& y) {
 // Wait for a tap (press + release). raw=true returns raw touch values.
 bool waitTap(int& x, int& y, uint32_t timeoutMs, bool raw = false) {
   uint32_t start = millis();
-  while (touch.touched() && !elapsed(start, 3000)) delay(5);     // let go of any previous press
+  // wait until any earlier press (e.g. the 3-second hold) is let go, so it
+  // can't count as a tap on whatever is drawn next
+  while (touch.touched()) {
+    if (elapsed(start, timeoutMs)) return false;
+    delay(5);
+  }
   while (!elapsed(start, timeoutMs)) {
     int rx, ry;
     if (rawTouch(rx, ry)) {
@@ -2021,17 +2088,20 @@ void loop() {
   if (vpnNow != lastVpn) { lastVpn = vpnNow; if (!needRedraw) drawHeader(); }
   if (restartAt && !before(restartAt)) ESP.restart();
 
-  if (WiFi.status() == WL_CONNECTED && cfg.url.length() &&
+  if (!job.running && WiFi.status() == WL_CONNECTED && cfg.url.length() &&
       (lastPollMs == 0 || elapsed(lastPollMs, POLL_INTERVAL_MS))) {
-    bool full = histCount == 0 || lastFullMs == 0 || elapsed(lastFullMs, FULL_REFRESH_MS);
-    bool changed = fetchEntries(full);
-    if (full && lastHttpCode == 200) lastFullMs = millis();
-    fetchIobCob();
-    everPolled = true;
-    lastPollMs = millis();
-    if (lastPollMs == 0) lastPollMs = 1;
-    (void)changed;
-    needRedraw = true;
+    startFetch(histCount == 0 || lastFullMs == 0 || elapsed(lastFullMs, FULL_REFRESH_MS));
+  }
+  // one request per pass; wait while an alarm pattern is playing so a slow
+  // reply can't hold a single note on
+  if (job.running && !curPat) {
+    if (WiFi.status() != WL_CONNECTED || cfg.url.isEmpty()) job.running = false;
+    else if (fetchStep()) {
+      everPolled = true;
+      lastPollMs = millis();
+      if (lastPollMs == 0) lastPollMs = 1;
+      needRedraw = true;
+    }
   }
 
   updateAlarm();

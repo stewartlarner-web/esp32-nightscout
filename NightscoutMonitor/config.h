@@ -40,6 +40,7 @@
 #define FULL_REFRESH_MS  900000UL  // reload the full 24h history every 15 min
 #define STALE_MINUTES    15        // reading older than this = "stale"
 #define GRAPH_HOURS      3         // hours shown on the main screen graph
+#define HTTP_TIMEOUT_MS  6000      // give up on a slow Nightscout reply after this; keeps alarms responsive
 
 // ---- Setup portal ----------------------------------------------------------
 #define PORTAL_AP_NAME     "Nightscout-Monitor"
