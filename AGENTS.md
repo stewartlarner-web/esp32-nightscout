@@ -1,0 +1,100 @@
+# AGENTS.md
+
+Guidance for AI coding agents (and people) changing this sketch.
+
+## What this is
+
+A bedside Nightscout glucose monitor for the LCDwiki 2.8" ESP32-32E touchscreen
+board (E32R28T / E32R28T-1). It shows the current reading, trend, a graph and
+24-hour stats, and it sounds alarms through the board's speaker.
+
+It is a hobby display, not a medical device. Someone may sleep next to it and
+rely on it to wake them for a low. Treat every change with that in mind.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `NightscoutMonitor/NightscoutMonitor.ino` | Empty on purpose; the Arduino IDE needs it to open the sketch |
+| `NightscoutMonitor/NightscoutMonitor_main.cpp` | All of the code |
+| `NightscoutMonitor/config.h` | Pins, timings, defaults, compile-time switches |
+| `TFT_eSPI_User_Setup/User_Setup.h` | Screen setup the user copies into the TFT_eSPI library |
+| `README.md` | Install and use instructions for the user |
+| `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
+
+## Hardware (don't change without a reason)
+
+- Board: ESP32-32E with a 2.8" 240x320 SPI panel and an XPT2046 resistive touch controller.
+- Screen driver: `ILI9341_2_DRIVER` is the default and right for most of these
+  boards. `ILI9341_DRIVER`, then `ST7789_DRIVER` (E32R28T-1), are fallbacks. Keep the
+  "try them in this order" comments in `User_Setup.h`.
+- Screen pins (HSPI): MISO 12, MOSI 13, SCLK 14, CS 15, DC 2, RST -1. SPI at 27 MHz.
+- Touch (own SPI): SCK 25, MOSI 32, MISO 39, CS 33, IRQ 36.
+- Backlight 21 (PWM, driven by the sketch), speaker DAC 26, amplifier enable 4
+  (LOW = on), RGB LED 22/16/17 (common anode, LOW = on).
+- The `#error` check near the top of the main file stops a build with the
+  wrong TFT_eSPI setup. Keep it.
+
+## Build and delivery
+
+- The user builds with the **Arduino IDE**, not PlatformIO. The deliverable is a
+  zip of this folder. The older PlatformIO project is retired.
+- Board: **ESP32 Dev Module**. esp32 core **2.0.17** is the known-good version
+  (the WireGuard library and TFT_eSPI both work with it). Code that touches the
+  core API must still compile on 3.x where there's already an
+  `ESP_ARDUINO_VERSION_MAJOR` branch.
+- Partition scheme: the code has firmware upload on the settings page, which
+  needs **Minimal SPIFFS (1.9MB APP with OTA)**. With **Huge APP (3MB No OTA)**
+  everything else works and the page reports that updates need the other scheme.
+  Keep the binary under 1.9 MB.
+- Libraries: TFT_eSPI (Bodmer), XPT2046_Touchscreen (Paul Stoffregen),
+  ArduinoJson **7**, WiFiManager (tzapu), WireGuard-ESP32 (Kenta Ida, only when
+  `ENABLE_WIREGUARD` is 1).
+- **No compiler is available in the agent workspace.** You can't build or flash.
+  Read changes carefully, keep them small, say plainly that they are untested on
+  hardware, and tell the user what to check after uploading.
+- Every delivery: update `README.md` if setup steps change, rezip the whole
+  folder with the same structure, and keep the `.ino` file name matching its folder.
+
+## Features that must keep working
+
+- **Settings page** (`http://nightscout.local` or the IP on the Info screen):
+  Nightscout URL and token, units, alarm levels, sound on/off, night hours,
+  brightness, screen flip, test sound, forget Wi-Fi, password, firmware update,
+  WireGuard settings. Settings persist in `Preferences` (NVS); don't rename
+  existing keys or users lose their setup.
+- **Setup flows**: WiFiManager hotspot `Nightscout-Monitor`, on-screen Wi-Fi
+  chooser, touch calibration, 3-second hold for the setup menu.
+- **Alarms**: urgent low, low, high, urgent high and no data (stale), with
+  speaker, flashing border and LED. Tap to snooze; snoozing urgent also snoozes
+  its non-urgent partner.
+- **Night mode**: dims between the configured hours; a tap wakes it for
+  `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
+
+## Safety rules
+
+- **Never weaken low alarms.** Don't lower their volume, lengthen their repeat
+  or snooze times, raise the stale timeout, let night mode or "sound off"
+  hide them visually, or make them easier to dismiss, unless the user asks for
+  that specific change in their own words. When unsure, choose the louder,
+  more frequent option.
+- Alarms must not depend on the network beyond fetching readings. Stale data
+  must raise the "no data" alarm, not show an old number as current.
+- Nothing that blocks for long (HTTP, DNS, WireGuard, OTA) may stop the alarm
+  loop. Keep timeouts short.
+- **Any remote access needs a password.** The settings page and firmware upload
+  must require the `admin` password before they're reachable from outside the
+  home network (WireGuard or anything added later). Don't add a remote feature
+  that works with a blank password, and don't log or show secrets (tokens, API
+  secret, WireGuard keys, the page password).
+- Escape user values put into HTML (`htmlEsc`).
+- The Nightscout connection is TLS without certificate checks. Don't claim it's
+  verified.
+
+## Style
+
+- Plain C++ in Arduino style, in the existing files. Don't split into many files
+  or add libraries without a good reason; each one is a manual install for the user.
+- Tunables go in `config.h` with a short comment.
+- Messages shown to the user (screen, settings page, README) are short plain
+  English for a non-programmer, UK spelling.
