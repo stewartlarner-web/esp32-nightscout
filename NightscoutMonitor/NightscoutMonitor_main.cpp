@@ -63,6 +63,7 @@ static const int SCREEN_W = 320, SCREEN_H = 240;
 #define C_RED       0xF800
 #define C_BAND      0x0120   // dark green target band
 #define C_ACCENT    0x05FF   // light blue
+#define C_GRID      0x3186   // dotted graph grid lines
 
 // ---- Settings --------------------------------------------------------------
 struct Settings {
@@ -784,7 +785,7 @@ void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
     struct tm lt; localtime_r(&tt, &lt);
     if (lt.tm_hour % step) continue;
     int x = xOf(t);
-    for (int y = gy; y < gy + plotH; y += 4) tft.drawPixel(x, y, C_DARK + 0x1082);
+    for (int y = gy; y < gy + plotH; y += 4) tft.drawPixel(x, y, C_GRID);
     char lbl[4]; snprintf(lbl, sizeof(lbl), "%02d", lt.tm_hour);
     tft.drawString(lbl, x, gy + plotH + 2, 1);
   }
@@ -1356,7 +1357,24 @@ String htmlEsc(const String& s) {
   return o;
 }
 
+// Refuse form posts that come from another web page (cross-site request
+// forgery): browsers send Origin (or Referer) with a form post, and it must
+// name this device. Requests with neither (old browsers, curl) are allowed.
+bool sameOrigin() {
+  if (server.method() == HTTP_GET) return true;
+  String o = server.header("Origin");
+  if (o.isEmpty()) o = server.header("Referer");
+  if (o.isEmpty()) return true;
+  int p = o.indexOf("://");
+  if (p < 0) return false;                    // "null" or junk: refuse
+  o = o.substring(p + 3);
+  int slash = o.indexOf('/');
+  if (slash >= 0) o = o.substring(0, slash);
+  return o.equalsIgnoreCase(server.hostHeader());
+}
+
 bool authed() {
+  if (!sameOrigin()) { server.send(403, "text/plain", "Refused: request came from another web page."); return false; }
   if (cfg.webPass.isEmpty()) return true;
   if (server.authenticate("admin", cfg.webPass.c_str())) return true;
   server.requestAuthentication(BASIC_AUTH, "Nightscout Monitor");
@@ -1384,6 +1402,9 @@ void sendPage(const String& msg = "") {
   String h; h.reserve(6000);
   h += FPSTR(PAGE_HEAD);
   if (msg.length()) h += "<div class=ok>" + htmlEsc(msg) + "</div>";
+  if (cfg.webPass.isEmpty())
+    h += "<div class=note style='color:#fa3'><b>No password set.</b> Anyone on your Wi-Fi can change the alarms or "
+         "replace the firmware. Set one under <i>Settings page password</i> below.</div>";
 
   const Reading* r = latest();
   h += "<div class=bg><b id=v style='color:";
@@ -1583,13 +1604,15 @@ void handleUpdateDone() {
   server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>"
               "Firmware updated. Restarting - this page will reload in 25 seconds."
               "<script>setTimeout(()=>location='/',25000)</script></body>");
+  needRedraw = false;
+  drawMessage("Firmware updated", "Restarting...");
   restartAt = millis() + 1500;
 }
 
 void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    otaAllowed = cfg.webPass.isEmpty() || server.authenticate("admin", cfg.webPass.c_str());
+    otaAllowed = sameOrigin() && (cfg.webPass.isEmpty() || server.authenticate("admin", cfg.webPass.c_str()));
     if (!otaAllowed) return;
     stopSound();
     drawMessage("Updating firmware", "Don't unplug...");
@@ -1640,6 +1663,8 @@ void startWebUi() {
     });
     server.onNotFound([]() { server.sendHeader("Location", "/"); server.send(302); });
   }
+  static const char* hdrs[] = { "Origin", "Referer" };
+  server.collectHeaders(hdrs, 2);
   server.begin();
   webRunning = true;
   MDNS.end();
@@ -2072,7 +2097,7 @@ void setup() {
 }
 
 void loop() {
-  handleTouch();
+  if (!restartAt) handleTouch();             // nothing to tap while restarting
   soundUpdate();
 
   // settings web page
@@ -2108,7 +2133,8 @@ void loop() {
   updateBacklight();
   updateLed();
 
-  if (needRedraw) drawScreen();
+  if (restartAt) { /* keep the "Restarting" message up */ }
+  else if (needRedraw) drawScreen();
   else if (elapsed(lastDrawMs, 20000)) {          // keep clock + "min ago" ticking
     if (screen == 0) { drawHeader(); drawStatusLine(); if (alarmActive) drawAlarmBorder(flashOn); lastDrawMs = millis(); }
     else drawScreen();
