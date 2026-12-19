@@ -1021,7 +1021,7 @@ void drawInfoScreen() {
   row("VPN", wgStatusText(), wgConnected() ? C_GREEN : (cfg.wgOn ? C_AMBER : C_DIM));
   row("Alarms", "U.low " + fmtBg(cfg.urgentLow) + "  low " + fmtBg(cfg.low) +
                 "  high " + fmtBg(cfg.high) + "  U.high " + fmtBg(cfg.urgentHigh));
-  row("Sound", cfg.sound ? "on" : "off");
+  row("Sound", String(cfg.sound ? "on" : "off") + "        Firmware " FW_VERSION);
 #if defined(ST7789_DRIVER)
   row("Screen", "ST7789 driver  " + String(tft.width()) + "x" + String(tft.height()));
 #elif defined(ILI9341_2_DRIVER)
@@ -1482,7 +1482,7 @@ void sendPage(const String& msg = "") {
 
   // ---- Firmware ----
   h += "<form method=post action=/update enctype=multipart/form-data><h2>Firmware update</h2>";
-  h += "<div class=note>In Arduino IDE: Sketch &rarr; Export Compiled Binary, then upload the <i>NightscoutMonitor_main.ino.bin</i> / <i>.ino.bin</i> file from the sketch's build folder.</div>";
+  h += "<div class=note>Running version <b>" FW_VERSION "</b>.<br>In Arduino IDE: Sketch &rarr; Export Compiled Binary, then upload the <i>NightscoutMonitor.ino.bin</i> file from the sketch's build folder.</div>";
   h += "<input type=file name=fw accept=.bin style='margin-top:8px'><button class=sec>Upload firmware</button></form>";
 
   h += "<h2>Tools</h2>";
@@ -1550,6 +1550,7 @@ void handleStatus() {
   j["alarm"] = alarmActive ? ALARM_NAMES[alarmLevel] : "";
   j["vpn"] = wgStatusText();
   j["sound"] = cfg.sound;
+  j["version"] = FW_VERSION;
   String out; serializeJson(j, out);
   server.send(200, "application/json", out);
 }
@@ -2041,7 +2042,7 @@ void firstRunWifi(const char* apPass) {
 // ---------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
-  Serial.println("\nNightscout monitor starting");
+  Serial.println("\nNightscout monitor " FW_VERSION " starting");
 
   pinMode(AUDIO_EN_PIN, OUTPUT); digitalWrite(AUDIO_EN_PIN, HIGH);   // amp off
 #if LED_ENABLED

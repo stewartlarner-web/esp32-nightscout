@@ -54,3 +54,6 @@ Note: anyone on your home network can open this page.
 That means TFT_eSPI isn't using the setup for this screen. Copy `TFT_eSPI_User_Setup/User_Setup.h` over `Documents/Arduino/libraries/TFT_eSPI/User_Setup.h`, and check `User_Setup_Select.h` in the same folder has only `#include <User_Setup.h>` active (every other `#include <User_Setups/...>` line starts with `//`).
 The sketch now refuses to compile if the screen size or pins are wrong, and tells you why.
 If only part of the screen is used and the rest is noise, the driver is wrong: try the next one listed in User_Setup.h. The Info screen shows which driver is in use.
+
+## Which version is on the board?
+Tap the screen twice for the Info screen: the firmware version is on the *Sound* line. The settings page shows it under *Firmware update*. Changes in each version are listed in `CHANGELOG.md`.

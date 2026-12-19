@@ -55,6 +55,10 @@ rely on it to wake them for a low. Treat every change with that in mind.
   hardware, and tell the user what to check after uploading.
 - Every delivery: update `README.md` if setup steps change, rezip the whole
   folder with the same structure, and keep the `.ino` file name matching its folder.
+- **Versioning:** every release bumps `FW_VERSION` in `config.h` by one patch
+  number (1.0.1, 1.0.2, 1.0.3, ...), adds an entry to `CHANGELOG.md`, is tagged
+  `vX.Y.Z` in git with a GitHub release, and the zip is named
+  `NightscoutMonitor-X.Y.Z.zip`. One version per release, not per commit.
 
 ## Features that must keep working
 
