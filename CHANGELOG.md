@@ -4,7 +4,8 @@ The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
 ## 1.0.2 - 2026-12-19
-- The start-up screens show the firmware version at the bottom.
+- The start-up screens show "Designed by 1550 Networks" and the firmware
+  version at the bottom.
 
 ## 1.0.1 - 2026-12-19
 First numbered release.

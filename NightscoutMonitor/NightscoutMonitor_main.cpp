@@ -453,11 +453,12 @@ void drawMessage(const char* title, const char* line) {
   tft.setTextDatum(TL_DATUM);
 }
 
-// Start-up screens: the message plus the firmware version at the bottom.
+// Start-up screens: the message plus credit and firmware version at the bottom.
 void drawBootMessage(const char* line) {
   drawMessage("Nightscout Monitor", line);
   tft.setTextDatum(BC_DATUM);
   tft.setTextColor(C_DIM, C_BG);
+  tft.drawString("Designed by 1550 Networks", SCREEN_W / 2, SCREEN_H - 26, 2);
   tft.drawString("Firmware " FW_VERSION, SCREEN_W / 2, SCREEN_H - 8, 2);
   tft.setTextDatum(TL_DATUM);
 }
