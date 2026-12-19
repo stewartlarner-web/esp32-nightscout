@@ -113,7 +113,8 @@ uint32_t lastPollMs = 0, lastFullMs = 0, lastOkMs = 0;
 bool     everPolled = false;
 uint32_t lastNewReadingMs = 0;   // millis() when the newest reading last changed
 uint32_t dataWaitStartMs = 0;    // millis() when we started waiting for a first reading
-bool     needRedraw = true;
+bool     needRedraw = true;       // redraw the whole screen
+bool     dataChanged = false;     // new data: update the changing parts in place
 uint32_t lastDrawMs = 0;
 int      screen = 0;           // 0 = now, 1 = 24h, 2 = info
 const int NUM_SCREENS = 3;
@@ -703,7 +704,7 @@ bool fetchStep() {
   uint32_t newest = histCount ? hist[histCount - 1].t : 0;
   if (!everPolled || newest != job.newestBefore || histCount != job.countBefore ||
       lastHttpCode != job.codeBefore || !sameFloat(iob, job.iobBefore) || !sameFloat(cob, job.cobBefore))
-    needRedraw = true;
+    dataChanged = true;
   return true;
 }
 
@@ -752,7 +753,7 @@ bool deltaValue(int& out) {
 // ---------------------------------------------------------------------------
 //  Drawing
 // ---------------------------------------------------------------------------
-void drawArrowShape(int cx, int cy, float angleDeg, int len, uint16_t col) {
+void drawArrowShape(TFT_eSPI& g, int cx, int cy, float angleDeg, int len, uint16_t col) {
   float a = angleDeg * DEG_TO_RAD;
   float dx = cosf(a), dy = sinf(a);
   float px = -dy, py = dx;                    // perpendicular
@@ -760,25 +761,25 @@ void drawArrowShape(int cx, int cy, float angleDeg, int len, uint16_t col) {
   float tailx = cx - dx * len / 2, taily = cy - dy * len / 2;
   float head = len * 0.45f, half = len * 0.32f;
   float bx = tipx - dx * head, by = tipy - dy * head;
-  tft.drawWideLine(tailx, taily, bx + dx * 2, by + dy * 2, len * 0.18f, col, C_BG);
-  tft.fillTriangle(tipx, tipy, bx + px * half, by + py * half, bx - px * half, by - py * half, col);
+  g.drawWideLine(tailx, taily, bx + dx * 2, by + dy * 2, len * 0.18f, col, C_BG);
+  g.fillTriangle(tipx, tipy, bx + px * half, by + py * half, bx - px * half, by - py * half, col);
 }
 
-void drawTrend(uint8_t dir, int cx, int cy, uint16_t col) {
+void drawTrend(TFT_eSPI& g, uint8_t dir, int cx, int cy, uint16_t col) {
   switch (dir) {
-    case D_DOUBLEUP:   drawArrowShape(cx - 14, cy, -90, 50, col); drawArrowShape(cx + 14, cy, -90, 50, col); break;
-    case D_UP:         drawArrowShape(cx, cy, -90, 56, col); break;
-    case D_45UP:       drawArrowShape(cx, cy, -45, 56, col); break;
-    case D_FLAT:       drawArrowShape(cx, cy,   0, 56, col); break;
-    case D_45DOWN:     drawArrowShape(cx, cy,  45, 56, col); break;
-    case D_DOWN:       drawArrowShape(cx, cy,  90, 56, col); break;
-    case D_DOUBLEDOWN: drawArrowShape(cx - 14, cy, 90, 50, col); drawArrowShape(cx + 14, cy, 90, 50, col); break;
+    case D_DOUBLEUP:   drawArrowShape(g, cx - 14, cy, -90, 50, col); drawArrowShape(g, cx + 14, cy, -90, 50, col); break;
+    case D_UP:         drawArrowShape(g, cx, cy, -90, 56, col); break;
+    case D_45UP:       drawArrowShape(g, cx, cy, -45, 56, col); break;
+    case D_FLAT:       drawArrowShape(g, cx, cy,   0, 56, col); break;
+    case D_45DOWN:     drawArrowShape(g, cx, cy,  45, 56, col); break;
+    case D_DOWN:       drawArrowShape(g, cx, cy,  90, 56, col); break;
+    case D_DOUBLEDOWN: drawArrowShape(g, cx - 14, cy, 90, 50, col); drawArrowShape(g, cx + 14, cy, 90, 50, col); break;
     default: break;
   }
 }
 
-void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
-  tft.fillRect(gx, gy, gw, gh, C_BG);
+void drawGraphTo(TFT_eSPI& g, int gx, int gy, int gw, int gh, int hours, int dotR) {
+  g.fillRect(gx, gy, gw, gh, C_BG);
   uint32_t tNow = timeValid() ? nowEpoch() : (histCount ? hist[histCount - 1].t : 0);
   if (!tNow) return;
   uint32_t tStart = tNow - hours * 3600;
@@ -795,38 +796,52 @@ void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
 
   // target band + lines
   int yH = yOf(cfg.high), yL = yOf(cfg.low);
-  tft.fillRect(gx, yH, gw, yL - yH, C_BAND);
+  g.fillRect(gx, yH, gw, yL - yH, C_BAND);
   for (int x = gx; x < gx + gw; x += 6) {
-    tft.drawFastHLine(x, yOf(cfg.urgentLow), 3, 0x7800);
-    tft.drawFastHLine(x, yOf(cfg.urgentHigh), 3, 0x7800);
+    g.drawFastHLine(x, yOf(cfg.urgentLow), 3, 0x7800);
+    g.drawFastHLine(x, yOf(cfg.urgentHigh), 3, 0x7800);
   }
 
   // hour gridlines + labels
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setTextDatum(TC_DATUM);
+  g.setTextColor(C_DIM, C_BG);
+  g.setTextDatum(TC_DATUM);
   int step = hours > 6 ? 3 : 1;
   for (uint32_t t = (tStart / 3600 + 1) * 3600; t <= tNow; t += 3600) {
     time_t tt = t;
     struct tm lt; localtime_r(&tt, &lt);
     if (lt.tm_hour % step) continue;
     int x = xOf(t);
-    for (int y = gy; y < gy + plotH; y += 4) tft.drawPixel(x, y, C_GRID);
+    for (int y = gy; y < gy + plotH; y += 4) g.drawPixel(x, y, C_GRID);
     char lbl[4]; snprintf(lbl, sizeof(lbl), "%02d", lt.tm_hour);
-    tft.drawString(lbl, x, gy + plotH + 2, 1);
+    g.drawString(lbl, x, gy + plotH + 2, 1);
   }
-  tft.setTextDatum(TL_DATUM);
+  g.setTextDatum(TL_DATUM);
 
   // y-axis labels for target range
-  tft.setTextColor(C_DIM);
-  tft.drawString(fmtBg(cfg.high), gx + 2, yH - 9, 1);
-  tft.drawString(fmtBg(cfg.low), gx + 2, yL + 2, 1);
+  g.setTextColor(C_DIM);
+  g.drawString(fmtBg(cfg.high), gx + 2, yH - 9, 1);
+  g.drawString(fmtBg(cfg.low), gx + 2, yL + 2, 1);
 
   // readings
   for (int i = 0; i < histCount; i++) {
     if (hist[i].t < tStart) continue;
     int x = xOf(hist[i].t), y = yOf(hist[i].sgv);
-    if (dotR <= 1) tft.fillRect(x, y - 1, 2, 2, colourFor(hist[i].sgv));
-    else tft.fillCircle(x, y, dotR, colourFor(hist[i].sgv));
+    if (dotR <= 1) g.fillRect(x, y - 1, 2, 2, colourFor(hist[i].sgv));
+    else g.fillCircle(x, y, dotR, colourFor(hist[i].sgv));
+  }
+}
+
+// Draws the graph off-screen first (when there's memory for it) and copies it
+// over in one go, so the graph updates without blanking.
+void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
+  TFT_eSprite spr(&tft);
+  spr.setColorDepth(8);
+  if (ESP.getMaxAllocHeap() > (uint32_t)(gw * gh + 40000) && spr.createSprite(gw, gh)) {
+    drawGraphTo(spr, 0, 0, gw, gh, hours, dotR);
+    spr.pushSprite(gx, gy);
+    spr.deleteSprite();
+  } else {
+    drawGraphTo(tft, gx, gy, gw, gh, hours, dotR);
   }
 }
 
@@ -938,11 +953,49 @@ void drawStatusLine() {
   tft.setTextDatum(TL_DATUM);
 }
 
-void drawNowScreen() {
-  tft.fillScreen(C_BG);
+// The big reading, its arrow and HIGH/LOW, all in one colour. dy shifts it up
+// when drawing into the off-screen copy of that strip.
+const int READ_Y = 28, READ_H = 84;           // the strip between the header and the status line
+void drawReadingTo(TFT_eSPI& g, int dy, const Reading* r, uint16_t col, bool stale) {
+  String v = fmtBg(r->sgv);
+  if (r->sgv >= 400) v = cfg.mmol ? "22.2" : "400";
+  int w = tft.textWidth(v, 8);
+  int x = max(6, (236 - w) / 2);
+  g.setTextDatum(TL_DATUM);
+  g.setTextColor(col, C_BG);
+  g.drawString(v, x, 32 - dy, 8);
+  if (stale) g.fillRect(x - 4, 68 - dy, w + 8, 4, col);
+  if (r->sgv >= 400 || r->sgv <= 39) g.drawString(r->sgv >= 400 ? "HIGH" : "LOW", x + w + 2, 34 - dy, 2);
+  if (!stale) drawTrend(g, r->dir, 278, 70 - dy, col);
+}
+
+void drawReading(const Reading* r, uint16_t col, bool stale) {
+  // one-colour strip: 1 bit per pixel is only ~3.4 KB
+  TFT_eSprite spr(&tft);
+  spr.setColorDepth(1);
+  if (spr.createSprite(SCREEN_W, READ_H)) {
+    spr.fillSprite(0);
+    drawReadingTo(spr, READ_Y, r, TFT_WHITE, stale);   // any set bit; real colour applied on push
+    spr.setBitmapColor(col, C_BG);
+    spr.pushSprite(0, READ_Y);
+    spr.deleteSprite();
+  } else {
+    tft.fillRect(0, READ_Y, SCREEN_W, READ_H, C_BG);
+    drawReadingTo(tft, 0, r, col, stale);
+  }
+}
+
+int nowLayout = 0;                            // what the main screen is showing: 1 not set up, 2 no readings, 3 reading
+
+// clear=false: just update the parts that change (used when new data arrives)
+void drawNowScreen(bool clear = true) {
+  const Reading* r = latest();
+  int layout = cfg.url.isEmpty() ? 1 : !r ? 2 : 3;
+  if (layout != nowLayout || layout != 3) clear = true;
+  nowLayout = layout;
+  if (clear) tft.fillScreen(C_BG);
   drawHeader();
 
-  const Reading* r = latest();
   if (cfg.url.isEmpty()) {
     String l = WiFi.status() == WL_CONNECTED ? "Open http://" + WiFi.localIP().toString() + " to set up"
                                              : String("Hold the screen for 3 seconds to open setup");
@@ -968,27 +1021,15 @@ void drawNowScreen() {
   int age = ageMinutes();
   bool stale = age >= STALE_MINUTES;
   uint16_t col = stale ? C_DIM : colourFor(r->sgv);
-
-  String v = fmtBg(r->sgv);
-  if (r->sgv >= 400) v = cfg.mmol ? "22.2" : "400";
-  int w = tft.textWidth(v, 8);
-  int x = max(6, (236 - w) / 2);
-  tft.setTextColor(col, C_BG);
-  tft.drawString(v, x, 32, 8);
-  if (stale) tft.drawWideLine(x - 4, 70, x + w + 4, 70, 4, C_DIM, C_BG);
-  if (r->sgv >= 400 || r->sgv <= 39) {
-    tft.setTextColor(col, C_BG);
-    tft.drawString(r->sgv >= 400 ? "HIGH" : "LOW", x + w + 2, 34, 2);
-  }
-
-  if (!stale) drawTrend(r->dir, 278, 70, col);
+  drawReading(r, col, stale);
 
   drawStatusLine();
   drawGraph(0, 142, SCREEN_W, 98, GRAPH_HOURS, 2);
 }
 
-void draw24hScreen() {
-  tft.fillScreen(C_BG);
+void draw24hScreen(bool clear = true) {
+  if (clear) tft.fillScreen(C_BG);
+  else tft.fillRect(0, 28, SCREEN_W, 82, C_BG);  // just the stats; the graph replaces itself
   drawHeader();
 
   // stats over last 24h
@@ -1073,6 +1114,20 @@ void drawScreen() {
   }
   lastDrawMs = millis();
   needRedraw = false;
+  dataChanged = false;
+}
+
+void drawAlarmBorder(bool on);
+
+// New data arrived: update what changed without clearing the screen.
+void drawScreenPartial() {
+  switch (screen) {
+    case 0: drawNowScreen(false); if (alarmActive) drawAlarmBorder(flashOn); break;
+    case 1: draw24hScreen(false); break;
+    default: drawInfoScreen(false); break;
+  }
+  lastDrawMs = millis();
+  dataChanged = false;
 }
 
 void drawAlarmBorder(bool on) {
@@ -2164,6 +2219,7 @@ void loop() {
 
   if (restartAt) { /* keep the "Restarting" message up */ }
   else if (needRedraw) drawScreen();
+  else if (dataChanged) drawScreenPartial();
   else if (elapsed(lastDrawMs, 20000)) {          // keep clock + "min ago" ticking
     // partial updates only: a full redraw clears the screen and flickers
     if (screen == 0) { drawHeader(); drawStatusLine(); if (alarmActive) drawAlarmBorder(flashOn); }

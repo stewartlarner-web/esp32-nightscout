@@ -3,6 +3,13 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.4 - 2026-12-19
+- New readings no longer clear the screen. Only the reading, arrow, status
+  line and graph change, and they're drawn off-screen first and copied over
+  in one go, so there's no blank flash. The 24-hour and Info screens also
+  update in place. A full redraw now only happens when you change screens,
+  an alarm starts or stops, or settings are saved.
+
 ## 1.0.3 - 2026-12-19
 - Fixes the whole screen flickering. It was being cleared and redrawn after
   every Nightscout check (twice since 1.0.1) and every 20 seconds on the
