@@ -453,6 +453,15 @@ void drawMessage(const char* title, const char* line) {
   tft.setTextDatum(TL_DATUM);
 }
 
+// Start-up screens: the message plus the firmware version at the bottom.
+void drawBootMessage(const char* line) {
+  drawMessage("Nightscout Monitor", line);
+  tft.setTextDatum(BC_DATUM);
+  tft.setTextColor(C_DIM, C_BG);
+  tft.drawString("Firmware " FW_VERSION, SCREEN_W / 2, SCREEN_H - 8, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
 // Put the current settings into the setup-portal fields, so saving Wi-Fi there
 // doesn't overwrite changes made on the web settings page.
 void refreshParams() {
@@ -2065,7 +2074,7 @@ void setup() {
 
   touchSPI.begin(TOUCH_SCK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS_PIN);
   touch.begin(touchSPI);
-  drawMessage("Nightscout Monitor", "Connecting to Wi-Fi...");
+  drawBootMessage("Connecting to Wi-Fi...");
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -2091,7 +2100,7 @@ void setup() {
   startWebUi();
 
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
-  drawMessage("Nightscout Monitor", "Getting time + readings...");
+  drawBootMessage("Getting time + readings...");
   for (int i = 0; i < 50 && !timeValid(); i++) delay(100);
 
   needRedraw = true;

@@ -56,4 +56,4 @@ The sketch now refuses to compile if the screen size or pins are wrong, and tell
 If only part of the screen is used and the rest is noise, the driver is wrong: try the next one listed in User_Setup.h. The Info screen shows which driver is in use.
 
 ## Which version is on the board?
-Tap the screen twice for the Info screen: the firmware version is on the *Sound* line. The settings page shows it under *Firmware update*. Changes in each version are listed in `CHANGELOG.md`.
+It's shown at the bottom of the screen while the monitor starts up. Or tap the screen twice for the Info screen: the firmware version is on the *Sound* line. The settings page shows it under *Firmware update*. Changes in each version are listed in `CHANGELOG.md`.
