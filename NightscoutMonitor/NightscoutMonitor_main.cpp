@@ -638,13 +638,21 @@ struct FetchJob {
   int      page = 0;
   uint32_t newestBefore = 0;
   uint32_t cursor = 0, cutoff = 0;
+  // what was on screen before, so we only redraw when something changed
+  int      countBefore = 0, codeBefore = 0;
+  float    iobBefore = NAN, cobBefore = NAN;
 } job;
+
+static bool sameFloat(float a, float b) { return (isnan(a) && isnan(b)) || a == b; }
 
 void startFetch(bool full) {
   job = FetchJob();
   job.running = true;
   job.full = full || histCount == 0;
   job.newestBefore = histCount ? hist[histCount - 1].t : 0;
+  job.countBefore = histCount;
+  job.codeBefore = lastHttpCode;
+  job.iobBefore = iob; job.cobBefore = cob;
   job.cutoff = timeValid() ? nowEpoch() - 24 * 3600 : 0;
 }
 
@@ -684,11 +692,18 @@ bool fetchStep() {
         else job.cursor = oldest;
       }
     }
-    if (job.entriesDone) { finishEntries(); needRedraw = true; }
+    if (job.entriesDone) finishEntries();
     return false;
   }
   if (job.anyOk) fetchIobCob();               // skip the optional extra request if the site is failing
   job.running = false;
+  // A full redraw clears the whole screen, which shows as a flicker, so only
+  // do it when something on screen has changed. The clock and "min ago" are
+  // updated separately without clearing the screen.
+  uint32_t newest = histCount ? hist[histCount - 1].t : 0;
+  if (!everPolled || newest != job.newestBefore || histCount != job.countBefore ||
+      lastHttpCode != job.codeBefore || !sameFloat(iob, job.iobBefore) || !sameFloat(cob, job.cobBefore))
+    needRedraw = true;
   return true;
 }
 
@@ -1010,13 +1025,17 @@ void draw24hScreen() {
   drawGraph(0, 110, SCREEN_W, 130, 24, 1);
 }
 
-void drawInfoScreen() {
-  tft.fillScreen(C_BG);
+// clear=false updates the values in place (no flicker) for the periodic refresh
+void drawInfoScreen(bool clear = true) {
+  if (clear) tft.fillScreen(C_BG);
   drawHeader();
   int y = 34;
   auto row = [&](const char* k, String v, uint16_t c = C_TEXT) {
     tft.setTextColor(C_DIM, C_BG); tft.drawString(k, 10, y, 2);
-    tft.setTextColor(c, C_BG);     tft.drawString(v, 100, y, 2);
+    tft.setTextColor(c, C_BG);
+    tft.setTextPadding(SCREEN_W - 100 - 4);     // blank out the rest of the old value
+    tft.drawString(v, 100, y, 2);
+    tft.setTextPadding(0);
     y += 18;
   };
   row("Nightscout", cfg.url.length() ? urlHost() : String("(not set)"));
@@ -2136,7 +2155,6 @@ void loop() {
       everPolled = true;
       lastPollMs = millis();
       if (lastPollMs == 0) lastPollMs = 1;
-      needRedraw = true;
     }
   }
 
@@ -2147,8 +2165,11 @@ void loop() {
   if (restartAt) { /* keep the "Restarting" message up */ }
   else if (needRedraw) drawScreen();
   else if (elapsed(lastDrawMs, 20000)) {          // keep clock + "min ago" ticking
-    if (screen == 0) { drawHeader(); drawStatusLine(); if (alarmActive) drawAlarmBorder(flashOn); lastDrawMs = millis(); }
-    else drawScreen();
+    // partial updates only: a full redraw clears the screen and flickers
+    if (screen == 0) { drawHeader(); drawStatusLine(); if (alarmActive) drawAlarmBorder(flashOn); }
+    else if (screen == 1) drawHeader();
+    else drawInfoScreen(false);
+    lastDrawMs = millis();
   }
 
   delay(10);

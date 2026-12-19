@@ -3,6 +3,13 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.3 - 2026-12-19
+- Fixes the whole screen flickering. It was being cleared and redrawn after
+  every Nightscout check (twice since 1.0.1) and every 20 seconds on the
+  24-hour and Info screens. It now redraws only when a new reading, IOB/COB or
+  a connection error changes what's shown; the clock and "min ago" update in
+  place.
+
 ## 1.0.2 - 2026-12-19
 - The start-up screens show "Designed by 1550 Networks" and the firmware
   version at the bottom.
