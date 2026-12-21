@@ -35,6 +35,17 @@ rely on it to wake them for a low. Treat every change with that in mind.
 - The `#error` check near the top of the main file stops a build with the
   wrong TFT_eSPI setup. Keep it.
 
+Second board (from 1.0.5): **Waveshare ESP32-S3-Touch-LCD-2.8**, chosen
+automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
+`config.h`; `User_Setup.h` branches on `CONFIG_IDF_TARGET_ESP32S3` too).
+- ST7789 IPS, 240x320: MOSI 45, SCLK 40, CS 42, DC 41, RST 39, backlight 5. Inverted by default.
+- Capacitive touch on I2C (SDA 1, SCL 3, INT 4, RST 2): CST328 at 0x1A (V1)
+  or CST3530 at 0x58 (V2), detected at start-up. Uses the same 3-point calibration.
+- Sound: PCM5101 I2S DAC (BCLK 48, LRCK 38, DIN 47) fed by an audio task; no amp enable pin.
+- Power hold 7 (HIGH = stay on from battery). No RGB LED.
+- Board: ESP32S3 Dev Module, 16 MB flash, OPI PSRAM, USB CDC on boot enabled, same partition scheme.
+- Keep both boards building. Put board-only code behind `#if BOARD_WAVESHARE_S3`.
+
 ## Build and delivery
 
 - The user builds with the **Arduino IDE**, not PlatformIO. The deliverable is a

@@ -1,6 +1,7 @@
 // ===========================================================================
 //  Nightscout glucose monitor for the 2.8" ESP32-32E touchscreen
-//  (LCDwiki / Elecrow / Hosyond "E32R28T" and "E32R28T-1")
+//  (LCDwiki / Elecrow / Hosyond "E32R28T" and "E32R28T-1") and the
+//  Waveshare ESP32-S3-Touch-LCD-2.8 (picked from Tools > Board, see config.h)
 //
 //  - First boot: join the "Nightscout-Monitor" Wi-Fi from your phone and fill
 //    in your Wi-Fi, Nightscout URL, token, units and alarm levels.
@@ -16,7 +17,17 @@
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include <SPI.h>
-#include <XPT2046_Touchscreen.h>
+#include "config.h"
+#if BOARD_WAVESHARE_S3
+  #include <Wire.h>
+  #if ESP_ARDUINO_VERSION_MAJOR >= 3
+    #include "driver/i2s_std.h"
+  #else
+    #include "driver/i2s.h"
+  #endif
+#else
+  #include <XPT2046_Touchscreen.h>
+#endif
 #include <time.h>
 #include <math.h>
 #include <vector>
@@ -28,7 +39,6 @@
 #include "lwip/netif.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/version.h"
-#include "config.h"
 #if ENABLE_WIREGUARD
   #include <WireGuard-ESP32.h>
 #endif
@@ -37,16 +47,24 @@
 // (wrong setup = gap at the edge of the screen and white lines / garbage).
 // (The screen size is set below when the display is created, so the size in
 //  TFT_eSPI's User_Setup.h doesn't matter.)
-#if !defined(TFT_CS) || (TFT_CS != 15) || (TFT_DC != 2) || (TFT_SCLK != 14) || (TFT_MOSI != 13)
-  #error "TFT_eSPI pins don't match this board. Copy the supplied User_Setup.h into Documents/Arduino/libraries/TFT_eSPI/ (see README)."
+#if BOARD_WAVESHARE_S3
+  #if !defined(TFT_CS) || (TFT_CS != 42) || (TFT_DC != 41) || (TFT_SCLK != 40) || (TFT_MOSI != 45) || !defined(ST7789_DRIVER)
+    #error "TFT_eSPI isn't set up for the Waveshare ESP32-S3 board. Copy the supplied User_Setup.h into Documents/Arduino/libraries/TFT_eSPI/ (see README)."
+  #endif
+#else
+  #if !defined(TFT_CS) || (TFT_CS != 15) || (TFT_DC != 2) || (TFT_SCLK != 14) || (TFT_MOSI != 13)
+    #error "TFT_eSPI pins don't match this board. Copy the supplied User_Setup.h into Documents/Arduino/libraries/TFT_eSPI/ (see README)."
+  #endif
 #endif
 
 // ---------------------------------------------------------------------------
 //  Globals
 // ---------------------------------------------------------------------------
 TFT_eSPI tft(240, 320);      // force the correct panel size whatever User_Setup.h says
+#if !BOARD_WAVESHARE_S3
 SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen touch(TOUCH_CS_PIN, TOUCH_IRQ_PIN);
+#endif
 Preferences prefs;
 WiFiManager wm;
 
@@ -278,17 +296,101 @@ const Note* curPat = nullptr;
 int      curNote = 0;
 uint32_t noteStart = 0;
 
+#if BOARD_WAVESHARE_S3
+// No DAC pin on the S3: a small task streams a square wave to the PCM5101
+// over I2S. It runs on its own, so a slow network request in loop() can't
+// stretch or cut a note; loop() only changes the pitch.
+volatile uint16_t i2sFreq = 0;
+bool soundFault = false;                     // shown on the Info screen
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+i2s_chan_handle_t i2sTx = nullptr;
+#endif
+
+void audioTask(void*) {
+  static int16_t buf[256 * 2];               // 256 stereo frames, ~6 ms
+  uint32_t phase = 0;                        // one cycle = 65536
+  for (;;) {
+    uint32_t step = (uint32_t)(((uint64_t)i2sFreq << 16) / I2S_SAMPLE_RATE);
+    if (!step) phase = 0;
+    for (int i = 0; i < 256; i++) {
+      int16_t v = step ? ((phase & 0x8000) ? -I2S_VOLUME : I2S_VOLUME) : 0;
+      buf[2 * i] = v; buf[2 * i + 1] = v;
+      phase = (phase + step) & 0xFFFF;
+    }
+    size_t w;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    i2s_channel_write(i2sTx, buf, sizeof(buf), &w, portMAX_DELAY);
+#else
+    i2s_write(I2S_NUM_0, buf, sizeof(buf), &w, portMAX_DELAY);
+#endif
+  }
+}
+
+void soundInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  cc.auto_clear = true;
+  if (i2s_new_channel(&cc, &i2sTx, nullptr) != ESP_OK) { Serial.println("I2S: no channel"); soundFault = true; return; }
+  i2s_std_config_t sc = {
+    .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(I2S_SAMPLE_RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)I2S_BCLK_PIN,
+      .ws   = (gpio_num_t)I2S_LRCK_PIN,
+      .dout = (gpio_num_t)I2S_DOUT_PIN,
+      .din  = I2S_GPIO_UNUSED,
+      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+    },
+  };
+  if (i2s_channel_init_std_mode(i2sTx, &sc) != ESP_OK || i2s_channel_enable(i2sTx) != ESP_OK) {
+    Serial.println("I2S: setup failed"); soundFault = true; return;
+  }
+#else
+  i2s_config_t c = {};
+  c.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
+  c.sample_rate = I2S_SAMPLE_RATE;
+  c.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+  c.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  c.dma_buf_count = 4;
+  c.dma_buf_len = 256;
+  c.tx_desc_auto_clear = true;
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num = I2S_BCLK_PIN;
+  pins.ws_io_num = I2S_LRCK_PIN;
+  pins.data_out_num = I2S_DOUT_PIN;
+  pins.data_in_num = I2S_PIN_NO_CHANGE;
+  if (i2s_driver_install(I2S_NUM_0, &c, 0, nullptr) != ESP_OK || i2s_set_pin(I2S_NUM_0, &pins) != ESP_OK) {
+    Serial.println("I2S: setup failed"); soundFault = true; return;
+  }
+#endif
+  xTaskCreatePinnedToCore(audioTask, "audio", 3072, nullptr, 3, nullptr, 1);
+}
+
+void toneOut(uint16_t f) { i2sFreq = f; }
+void ampOn(bool) {}
+#else
+const bool soundFault = false;
+void soundInit() {
+  pinMode(AUDIO_EN_PIN, OUTPUT); digitalWrite(AUDIO_EN_PIN, HIGH);   // amp off
+}
+void toneOut(uint16_t f) { if (f) tone(SPEAKER_PIN, f); else noTone(SPEAKER_PIN); }
+void ampOn(bool on) { digitalWrite(AUDIO_EN_PIN, on ? LOW : HIGH); }   // off = no hiss
+#endif
+
 void playPattern(const Note* p) {
   if (!cfg.sound && p != PAT_CLICK) return;
   curPat = p; curNote = 0; noteStart = millis();
-  digitalWrite(AUDIO_EN_PIN, LOW);           // amp on
-  if (p[0].f) tone(SPEAKER_PIN, p[0].f); else noTone(SPEAKER_PIN);
+  ampOn(true);
+  toneOut(p[0].f);
 }
 
 void stopSound() {
   curPat = nullptr;
-  noTone(SPEAKER_PIN);
-  digitalWrite(AUDIO_EN_PIN, HIGH);          // amp off (no hiss)
+  toneOut(0);
+  ampOn(false);
 }
 
 void soundUpdate() {
@@ -297,7 +399,7 @@ void soundUpdate() {
   curNote++;
   if (curPat[curNote].ms == 0) { stopSound(); return; }
   noteStart = millis();
-  if (curPat[curNote].f) tone(SPEAKER_PIN, curPat[curNote].f); else noTone(SPEAKER_PIN);
+  toneOut(curPat[curNote].f);
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +420,8 @@ void loadSettings() {
   cfg.briDay     = prefs.getInt("bday", BRIGHTNESS_DAY);
   cfg.briNight   = prefs.getInt("bnight", BRIGHTNESS_NIGHT);
   cfg.flip       = prefs.getBool("flip", SCREEN_ROTATION == 3);
-#if defined(ILI9341_2_DRIVER)
-  cfg.invert     = prefs.getBool("invert", true);    // this driver shows inverted on these boards
+#if defined(ILI9341_2_DRIVER) || BOARD_WAVESHARE_S3
+  cfg.invert     = prefs.getBool("invert", true);    // these panels show inverted colours otherwise
 #else
   cfg.invert     = prefs.getBool("invert", false);
 #endif
@@ -1091,7 +1193,8 @@ void drawInfoScreen(bool clear = true) {
   row("VPN", wgStatusText(), wgConnected() ? C_GREEN : (cfg.wgOn ? C_AMBER : C_DIM));
   row("Alarms", "U.low " + fmtBg(cfg.urgentLow) + "  low " + fmtBg(cfg.low) +
                 "  high " + fmtBg(cfg.high) + "  U.high " + fmtBg(cfg.urgentHigh));
-  row("Sound", String(cfg.sound ? "on" : "off") + "        Firmware " FW_VERSION);
+  if (soundFault) row("Sound", "FAULT - no speaker output", C_RED);
+  else row("Sound", String(cfg.sound ? "on" : "off") + "        Firmware " FW_VERSION);
 #if defined(ST7789_DRIVER)
   row("Screen", "ST7789 driver  " + String(tft.width()) + "x" + String(tft.height()));
 #elif defined(ILI9341_2_DRIVER)
@@ -1260,12 +1363,110 @@ void updateLed() {
 // ---------------------------------------------------------------------------
 //  Touch
 // ---------------------------------------------------------------------------
+#if BOARD_WAVESHARE_S3
+// Capacitive touch: CST328 on V1 boards, CST3530 on V2 boards. Same pins,
+// different I2C address and register layout; found at start-up.
+#define CST328_ADDR  0x1A
+#define CST3530_ADDR 0x58
+uint8_t  capChip = 0;                        // 0 none, 1 CST328, 2 CST3530
+int      capX = 0, capY = 0;
+bool     capHeld = false;
+uint32_t capLastSeen = 0, capLastPoll = 0;
+
+bool capRead(uint8_t addr, uint32_t reg, uint8_t regLen, uint8_t* data, uint8_t len) {
+  Wire.beginTransmission(addr);
+  for (int i = regLen - 1; i >= 0; i--) Wire.write((uint8_t)(reg >> (8 * i)));
+  if (Wire.endTransmission(regLen == 2)) return false;   // CST3530 wants a repeated start
+  if (Wire.requestFrom(addr, len) != len) return false;
+  for (int i = 0; i < len; i++) data[i] = Wire.read();
+  return true;
+}
+
+bool capWrite(uint8_t addr, uint32_t reg, uint8_t regLen, const uint8_t* data = nullptr, uint8_t len = 0) {
+  Wire.beginTransmission(addr);
+  for (int i = regLen - 1; i >= 0; i--) Wire.write((uint8_t)(reg >> (8 * i)));
+  for (int i = 0; i < len; i++) Wire.write(data[i]);
+  return Wire.endTransmission(true) == 0;
+}
+
+void touchInit() {
+  Wire.begin(TOUCH_SDA, TOUCH_SCL, 400000);
+  Wire.setTimeOut(20);
+  pinMode(TOUCH_INT_PIN, INPUT);
+  pinMode(TOUCH_RST_PIN, OUTPUT);
+  // CST328: reset, then check its signature (0xCACA) and switch to normal mode
+  digitalWrite(TOUCH_RST_PIN, HIGH); delay(50);
+  digitalWrite(TOUCH_RST_PIN, LOW);  delay(5);
+  digitalWrite(TOUCH_RST_PIN, HIGH); delay(50);
+  uint8_t b[4] = {0};
+  if (capWrite(CST328_ADDR, 0xD101, 2) && capRead(CST328_ADDR, 0xD1FC, 2, b, 4) &&
+      ((b[3] << 8) | b[2]) == 0xCACA) {
+    capWrite(CST328_ADDR, 0xD109, 2);
+    capChip = 1;
+    Serial.println("Touch: CST328");
+    return;
+  }
+  // CST3530 (V2 boards)
+  digitalWrite(TOUCH_RST_PIN, LOW);  delay(100);
+  digitalWrite(TOUCH_RST_PIN, HIGH); delay(500);
+  Wire.beginTransmission(CST3530_ADDR);
+  if (Wire.endTransmission(true) == 0) { capChip = 2; Serial.println("Touch: CST3530"); return; }
+  Serial.println("Touch: no controller found");
+}
+
+// One reading straight from the controller (panel units, portrait 240x320)
+bool capPoll(int& x, int& y) {
+  uint8_t d[9] = {0}, zero = 0;
+  if (capChip == 1) {
+    if (!capRead(CST328_ADDR, 0xD005, 2, d, 1)) return false;
+    uint8_t n = d[0] & 0x0F;
+    bool ok = n > 0 && n <= 5 && capRead(CST328_ADDR, 0xD000, 2, d, 5);
+    capWrite(CST328_ADDR, 0xD005, 2, &zero, 1);           // clear for the next report
+    if (!ok) return false;
+    x = (d[1] << 4) | (d[3] >> 4);
+    y = (d[2] << 4) | (d[3] & 0x0F);
+    return true;
+  }
+  if (capChip == 2) {
+    if (!capRead(CST3530_ADDR, 0xD0070000, 4, d, 9)) return false;
+    capWrite(CST3530_ADDR, 0xD00002AB, 4);                // end of read
+    uint8_t n = d[3] & 0x0F;
+    if (n == 0 || n > 5 || (d[8] & 0xF0) == 0) return false;
+    x = ((d[7] & 0x0F) << 8) | d[4];
+    y = ((d[7] & 0xF0) << 4) | d[5];
+    return true;
+  }
+  return false;
+}
+
+// Counts as held while a touch was reported in the last 80 ms, so gaps
+// between the controller's reports don't look like the finger lifting.
+bool capTouch(int& x, int& y) {
+  if (!capLastPoll || elapsed(capLastPoll, 10)) {
+    capLastPoll = millis();
+    int px, py;
+    if (capPoll(px, py)) { capX = px; capY = py; capLastSeen = millis(); capHeld = true; }
+  }
+  if (capHeld && elapsed(capLastSeen, 80)) capHeld = false;
+  x = capX; y = capY;
+  return capHeld;
+}
+
+bool touchPressed() { int x, y; return capTouch(x, y); }
+#else
+void touchInit() {
+  touchSPI.begin(TOUCH_SCK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS_PIN);
+  touch.begin(touchSPI);
+}
+bool touchPressed() { return touch.touched(); }
+#endif
+
 bool     touchDown = false;
 uint32_t touchStart = 0, touchUpAt = 0;
 bool     longFired = false;
 
 void handleTouch() {
-  bool pressed = touch.touched();
+  bool pressed = touchPressed();
   if (pressed && !touchDown && elapsed(touchUpAt, 120)) {
     touchDown = true; touchStart = millis(); longFired = false;
   } else if (pressed && touchDown) {
@@ -1675,11 +1876,23 @@ void handleSecurity() {
 }
 
 bool otaAllowed = false;
+bool otaWrongChip = false;
+bool otaFirstChunk = false;
 
 void handleUpdateDone() {
   if (!authed()) return;
   needRedraw = true;
   if (!otaAllowed) { sendPage("Not allowed."); return; }
+  if (otaWrongChip) {
+    sendPage("Update refused: that file was built for the other kind of board. In Arduino IDE pick "
+#if BOARD_WAVESHARE_S3
+             "'ESP32S3 Dev Module'"
+#else
+             "'ESP32 Dev Module'"
+#endif
+             " under Tools > Board, export the binary again and upload that.");
+    return;
+  }
   if (Update.hasError() || !Update.isFinished()) {
     String e = Update.errorString();
     sendPage("Update failed: " + e + ". If it mentions the partition or space: in Arduino IDE set "
@@ -1699,11 +1912,22 @@ void handleUpdateUpload() {
   if (up.status == UPLOAD_FILE_START) {
     otaAllowed = sameOrigin() && (cfg.webPass.isEmpty() || server.authenticate("admin", cfg.webPass.c_str()));
     if (!otaAllowed) return;
+    otaWrongChip = false; otaFirstChunk = true;
     stopSound();
     drawMessage("Updating firmware", "Don't unplug...");
     Serial.printf("OTA: %s\n", up.filename.c_str());
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (otaAllowed && otaFirstChunk && up.currentSize >= 14) {
+      otaFirstChunk = false;
+      // bytes 12-13 of an ESP32 app image name the chip it was built for
+      if ((up.buf[12] | (up.buf[13] << 8)) != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        otaWrongChip = true;
+        Update.abort();
+        drawMessage("Wrong firmware file", "Built for a different board");
+        return;
+      }
+    }
     if (otaAllowed && Update.isRunning()) Update.write(up.buf, up.currentSize);
   } else if (up.status == UPLOAD_FILE_END) {
     if (otaAllowed && Update.isRunning()) Update.end(true);
@@ -1789,6 +2013,9 @@ void saveTouchCal() {
 
 // averaged raw reading while pressed
 bool rawTouch(int& rx, int& ry) {
+#if BOARD_WAVESHARE_S3
+  return capTouch(rx, ry);
+#else
   if (!touch.touched()) return false;
   long sx = 0, sy = 0; int n = 0;
   for (int i = 0; i < 8; i++) {
@@ -1799,6 +2026,7 @@ bool rawTouch(int& rx, int& ry) {
   if (!n) return false;
   rx = sx / n; ry = sy / n;
   return true;
+#endif
 }
 
 void mapTouch(int rx, int ry, int& x, int& y) {
@@ -1815,7 +2043,7 @@ bool waitTap(int& x, int& y, uint32_t timeoutMs, bool raw = false) {
   uint32_t start = millis();
   // wait until any earlier press (e.g. the 3-second hold) is let go, so it
   // can't count as a tap on whatever is drawn next
-  while (touch.touched()) {
+  while (touchPressed()) {
     if (elapsed(start, timeoutMs)) return false;
     delay(5);
   }
@@ -1826,7 +2054,7 @@ bool waitTap(int& x, int& y, uint32_t timeoutMs, bool raw = false) {
       delay(15);
       if (rawTouch(rx2, ry2)) { rx = (rx + rx2) / 2; ry = (ry + ry2) / 2; }
       uint32_t r = millis();
-      while (touch.touched() && !elapsed(r, 3000)) delay(5);
+      while (touchPressed() && !elapsed(r, 3000)) delay(5);
       delay(30);
       if (raw || !tcal.valid) { x = rx; y = ry; }
       else mapTouch(rx, ry, x, y);
@@ -1869,7 +2097,7 @@ bool calibrateTouch() {
     bool swap = abs(raw[1][1] - raw[0][1]) > abs(raw[1][0] - raw[0][0]);
     int x1 = swap ? raw[0][1] : raw[0][0], x2 = swap ? raw[1][1] : raw[1][0];
     int y1 = swap ? raw[0][0] : raw[0][1], y3 = swap ? raw[2][0] : raw[2][1];
-    if (abs(x2 - x1) < 400 || abs(y3 - y1) < 400) {
+    if (abs(x2 - x1) < TOUCH_CAL_MIN_SPAN || abs(y3 - y1) < TOUCH_CAL_MIN_SPAN) {
       drawMessage("Didn't quite catch that", "Let's try again");
       delay(1500);
       continue;
@@ -2106,9 +2334,9 @@ void firstRunWifi(const char* apPass) {
   wm.startConfigPortal(PORTAL_AP_NAME, apPass);
   for (;;) {
     if (wm.process() || WiFi.status() == WL_CONNECTED) break;   // done from the phone
-    if (touch.touched()) {
+    if (touchPressed()) {
       uint32_t t = millis();
-      while (touch.touched() && !elapsed(t, 3000)) delay(5);
+      while (touchPressed() && !elapsed(t, 3000)) delay(5);
       wm.stopConfigPortal();
       WiFi.mode(WIFI_STA);
       if ((tcal.valid || calibrateTouch()) && wifiPicker()) break;
@@ -2128,7 +2356,10 @@ void setup() {
   Serial.begin(115200);
   Serial.println("\nNightscout monitor " FW_VERSION " starting");
 
-  pinMode(AUDIO_EN_PIN, OUTPUT); digitalWrite(AUDIO_EN_PIN, HIGH);   // amp off
+#if BOARD_WAVESHARE_S3
+  pinMode(POWER_HOLD_PIN, OUTPUT); digitalWrite(POWER_HOLD_PIN, HIGH);   // stay on if USB power drops
+#endif
+  soundInit();
 #if LED_ENABLED
   pinMode(LED_R_PIN, OUTPUT); pinMode(LED_G_PIN, OUTPUT); pinMode(LED_B_PIN, OUTPUT);
 #endif
@@ -2147,8 +2378,7 @@ void setup() {
   Serial.printf("Display %dx%d\n", tft.width(), tft.height());
   setBacklight(cfg.briDay);
 
-  touchSPI.begin(TOUCH_SCK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS_PIN);
-  touch.begin(touchSPI);
+  touchInit();
   drawBootMessage("Connecting to Wi-Fi...");
 
   WiFi.mode(WIFI_STA);

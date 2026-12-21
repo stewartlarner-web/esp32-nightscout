@@ -1,5 +1,7 @@
 # Nightscout monitor case – 2.8" ESP32-32E (E32R28T)
 
+For the Waveshare ESP32-S3 2.8" board, use the case in [`waveshare-s3/`](waveshare-s3/README.md) instead.
+
 Two parts. The back is a wedge, so the monitor stands on its own, leaning back 18° like a bedside clock.
 Overall size: about 105 mm wide × 66 mm tall × 58 mm deep.
 

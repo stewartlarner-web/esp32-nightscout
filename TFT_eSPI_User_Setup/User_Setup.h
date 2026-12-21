@@ -1,6 +1,38 @@
-// TFT_eSPI setup for the LCDwiki 2.8" ESP32-32E display (E32R28T / E32R28T-1)
+// TFT_eSPI setup for the Nightscout monitor. One file covers both boards:
+//   - LCDwiki 2.8" ESP32-32E (E32R28T / E32R28T-1), Tools > Board "ESP32 Dev Module"
+//   - Waveshare ESP32-S3-Touch-LCD-2.8,             Tools > Board "ESP32S3 Dev Module"
+// The right half is picked from the board chosen in the Arduino IDE.
 // Copy this file over:  Documents/Arduino/libraries/TFT_eSPI/User_Setup.h
 
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+// ============================================================================
+//  Waveshare ESP32-S3-Touch-LCD-2.8 (2.8" IPS, ST7789)
+// ============================================================================
+#define USER_SETUP_INFO "Waveshare ESP32-S3-Touch-LCD-2.8"
+
+#define ST7789_DRIVER
+#define TFT_RGB_ORDER TFT_RGB     // if red and blue are swapped, change to TFT_BGR
+// Colour inversion is set by the sketch (settings page: "Invert colours").
+
+#define TFT_WIDTH  240
+#define TFT_HEIGHT 320
+
+#define TFT_MISO -1
+#define TFT_MOSI 45
+#define TFT_SCLK 40
+#define TFT_CS   42
+#define TFT_DC   41
+#define TFT_RST  39
+#define USE_HSPI_PORT             // avoids a start-up crash on the S3 with newer esp32 versions
+// Backlight (IO5) is controlled by the sketch, so TFT_BL is not set here.
+
+#define SPI_FREQUENCY       40000000
+#define SPI_READ_FREQUENCY  20000000
+
+#else
+// ============================================================================
+//  LCDwiki 2.8" ESP32-32E (E32R28T / E32R28T-1)
+// ============================================================================
 #define USER_SETUP_INFO "E32R28T 2.8in ESP32-32E"
 
 // ---- Pick ONE driver -------------------------------------------------------
@@ -28,7 +60,12 @@
 #define USE_HSPI_PORT
 // Backlight (IO21) is controlled by the sketch, so TFT_BL is not set here.
 
-// ---- Fonts -----------------------------------------------------------------
+// ---- SPI speed ---------------------------------------------------------------
+#define SPI_FREQUENCY       27000000   // 40000000 is faster but can cause streaks on some boards
+#define SPI_READ_FREQUENCY  20000000
+#endif
+
+// ---- Fonts (both boards) -------------------------------------------------------
 #define LOAD_GLCD
 #define LOAD_FONT2
 #define LOAD_FONT4
@@ -37,7 +74,3 @@
 #define LOAD_FONT8
 #define LOAD_GFXFF
 #define SMOOTH_FONT
-
-// ---- SPI speed ---------------------------------------------------------------
-#define SPI_FREQUENCY       27000000   // 40000000 is faster but can cause streaks on some boards
-#define SPI_READ_FREQUENCY  20000000
