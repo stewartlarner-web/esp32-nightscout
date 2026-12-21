@@ -3,6 +3,20 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.5 - 2026-12-20
+- Adds the Waveshare ESP32-S3-Touch-LCD-2.8 (IPS screen, capacitive touch).
+  The sketch picks the board from Tools > Board, so the same download builds
+  for either. The ESP32-32E board works as before.
+- On the Waveshare board: sound goes through its audio chip, touch works with
+  both the CST328 (V1) and CST3530 (V2) touch chips, and the board stays on if
+  USB power drops while a battery is fitted. It has no RGB LED, so alarms use
+  the screen and speaker only.
+- The supplied TFT_eSPI `User_Setup.h` now covers both boards.
+- Firmware upload on the settings page refuses a file built for the other
+  board instead of installing it.
+- New case for the Waveshare board in `case/waveshare-s3/`.
+- Untested on hardware.
+
 ## 1.0.4 - 2026-12-19
 - New readings no longer clear the screen. Only the reading, arrow, status
   line and graph change, and they're drawn off-screen first and copied over

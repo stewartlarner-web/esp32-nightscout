@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.4"
+#define FW_VERSION       "1.0.5"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -10,6 +10,37 @@
 //  the screen for 3 seconds to open it again).
 // ---------------------------------------------------------------------------
 
+// ---- Which board ------------------------------------------------------------
+// Picked automatically from Tools > Board in the Arduino IDE:
+//   "ESP32 Dev Module"   -> LCDwiki 2.8" ESP32-32E (E32R28T / E32R28T-1)
+//   "ESP32S3 Dev Module" -> Waveshare ESP32-S3-Touch-LCD-2.8
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  #define BOARD_WAVESHARE_S3 1
+#else
+  #define BOARD_WAVESHARE_S3 0
+#endif
+
+#if BOARD_WAVESHARE_S3
+// ---- Board pins (Waveshare ESP32-S3-Touch-LCD-2.8, IPS, capacitive touch) --
+// Screen pins are in TFT_eSPI's User_Setup.h (ST7789: MOSI 45, SCLK 40,
+// CS 42, DC 41, RST 39).
+#define TOUCH_SDA        1      // CST328 (V1 boards) or CST3530 (V2), I2C
+#define TOUCH_SCL        3
+#define TOUCH_INT_PIN    4
+#define TOUCH_RST_PIN    2
+
+#define BACKLIGHT_PIN    5
+#define I2S_BCLK_PIN     48     // PCM5101 audio DAC -> amplifier -> speaker
+#define I2S_LRCK_PIN     38
+#define I2S_DOUT_PIN     47
+#define I2S_SAMPLE_RATE  44100
+#define I2S_VOLUME       30000  // square-wave level, max 32767
+#define POWER_HOLD_PIN   7      // HIGH keeps the board on when running from a battery
+
+#define LED_ENABLED      0      // no RGB LED on this board
+#define TOUCH_CAL_MIN_SPAN 100  // calibration taps must be this far apart (touch units)
+
+#else
 // ---- Board pins (LCDwiki 2.8" ESP32-32E, E32R28T / E32R28T-1) -------------
 #define TOUCH_SCK        25
 #define TOUCH_MOSI       32
@@ -25,6 +56,8 @@
 #define LED_G_PIN        16
 #define LED_B_PIN        17
 #define LED_ENABLED      1      // 0 to keep the RGB LED off
+#define TOUCH_CAL_MIN_SPAN 400  // calibration taps must be this far apart (touch units)
+#endif
 
 // ---- Screen ---------------------------------------------------------------
 #define SCREEN_ROTATION  1      // 1 = landscape; 3 = landscape flipped 180°

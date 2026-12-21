@@ -21,6 +21,19 @@ If you already set TFT_eSPI up for this board last time and the LCDwiki demos wo
 
 The file uses the `ILI9341_2_DRIVER` setting, which suits most of these boards. If the picture doesn't fill the screen sideways, try the next driver listed in the file (put `//` in front of the active one and remove it from the next).
 
+## Waveshare ESP32-S3-Touch-LCD-2.8
+The same download also runs on the Waveshare ESP32-S3 2.8" board (IPS screen, capacitive touch). Steps 1 to 3 are the same; the supplied `User_Setup.h` covers both boards, so copy it again if you set up TFT_eSPI before 1.0.5. Then in the Tools menu:
+- Board: **ESP32S3 Dev Module**
+- USB CDC On Boot: **Enabled** (so the serial monitor works over the USB-C port)
+- Flash Size: **16MB (128Mb)**
+- PSRAM: **OPI PSRAM**
+- Partition Scheme: **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**
+- Upload Mode and USB Mode: leave as they are
+- Port: the board's COM port. If uploading doesn't start, hold the **BOOT** button while plugging the USB cable in, then try again.
+
+Use esp32 version **2.0.17** here too. XPT2046_Touchscreen isn't needed for this board, but it does no harm installed.
+The board has no RGB LED, so alarms show on screen and sound through its speaker. When you build the binary for a firmware update, keep the board set to ESP32S3 Dev Module: the settings page refuses a file built for the other board.
+
 ## 4. Open and upload
 1. Copy the `NightscoutMonitor` folder into `Documents/Arduino/`.
 2. Open `NightscoutMonitor/NightscoutMonitor.ino`.
