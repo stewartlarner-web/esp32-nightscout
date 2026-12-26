@@ -937,6 +937,7 @@ void drawGraphTo(TFT_eSPI& g, int gx, int gy, int gw, int gh, int hours, int dot
 // over in one go, so the graph updates without blanking.
 void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
   TFT_eSprite spr(&tft);
+  spr.setTextFont(1);   // TFT_eSPI leaves a new sprite's font pointer unset; on the S3 that crashed the first draw
   spr.setColorDepth(8);
   if (ESP.getMaxAllocHeap() > (uint32_t)(gw * gh + 40000) && spr.createSprite(gw, gh)) {
     drawGraphTo(spr, 0, 0, gw, gh, hours, dotR);
@@ -1074,6 +1075,7 @@ void drawReadingTo(TFT_eSPI& g, int dy, const Reading* r, uint16_t col, bool sta
 void drawReading(const Reading* r, uint16_t col, bool stale) {
   // one-colour strip: 1 bit per pixel is only ~3.4 KB
   TFT_eSprite spr(&tft);
+  spr.setTextFont(1);   // TFT_eSPI leaves a new sprite's font pointer unset; on the S3 that crashed the first draw
   spr.setColorDepth(1);
   if (spr.createSprite(SCREEN_W, READ_H)) {
     spr.fillSprite(0);
