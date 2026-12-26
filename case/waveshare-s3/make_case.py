@@ -17,9 +17,15 @@ STANDOFF_X = (-32.9, 27.1)
 POST_END = -12.3             # standoff ends are at -12.5: 0.2 mm squeeze
 BAR_T, BAR_W = 3.0, 7.0
 BAR_X0, BAR_X1 = -45.8, 40.0
-# bezel to body screws
-BOSS = [(sx * 44.5, sy * 27.5) for sx in (-1, 1) for sy in (-1, 1)]
-BOSS_D = 6.5
+# snap pins on the post ends hold the clamp bars
+PIN_D, PIN_HOLE = 3.3, 3.5    # pin shaft, hole in the bar
+BARB_D, BARB_LEN = 4.0, 1.75  # barb widest diameter, cone length
+SLOT_W = 1.0                  # split in the pin so it can squeeze through
+# snap clips: bezel hooks catch in windows in the body's side walls
+# (side -1 = left/USB end, +1 = right/speaker end; y centre; width)
+CLIPS = [(-1, 14.0, 7.0), (-1, -14.0, 7.0), (1, 21.5, 6.0), (1, -20.5, 6.0)]
+CLIP_T, CLIP_GAP = 1.6, 0.15  # arm thickness, gap to the wall
+HOOK, CATCH_Z, CLIP_END = 1.2, -8.9, -12.5
 TILT = math.radians(18)
 
 def bezel():
@@ -42,18 +48,34 @@ def bezel():
         for y in (-POST_Y, POST_Y):
             p = cq.Workplane("XY").workplane(offset=-PLATE).center(x, y).circle(POST_D / 2).extrude(POST_END + PLATE)
             b = b.union(p)
-            b = b.cut(cq.Workplane("XY").workplane(offset=POST_END).center(x, y).circle(1.1).extrude(8))
-    # countersunk M3 holes
-    for (x, y) in BOSS:
-        b = b.cut(cq.Workplane("XY").workplane(offset=-PLATE - 1).center(x, y).circle(1.7).extrude(PLATE + 2))
-        b = b.cut(cq.Workplane("XY").workplane(offset=-1.7).center(x, y).circle(1.7).workplane(offset=1.7).circle(3.4).loft())
+            # split snap pin: shaft through the bar, then a barb that holds it
+            z_barb = POST_END - BAR_T - 0.15      # bar is pulled 0.15 mm onto the standoffs
+            pin = cq.Workplane("XY").workplane(offset=POST_END).center(x, y).circle(PIN_D / 2).extrude(z_barb - POST_END)
+            barb = (cq.Workplane("XY").workplane(offset=z_barb).center(x, y).circle(BARB_D / 2)
+                    .workplane(offset=-BARB_LEN).circle(2.6 / 2).loft())
+            b = b.union(pin).union(barb)
+            tip = z_barb - BARB_LEN
+            b = b.cut(cq.Workplane("XY").box(SLOT_W, 6, (POST_END + 1.0) - tip + 0.01, centered=(True, True, False))
+                      .translate((x, y, tip - 0.01)))
+    # snap clip arms with hooks
+    for side, y, w in CLIPS:
+        x_out = side * (W2 - WALL - CLIP_GAP)
+        x_in = x_out - side * CLIP_T
+        arm = (cq.Workplane("XY").box(CLIP_T, w, -PLATE - CLIP_END + 0.01, centered=(True, True, False))
+               .translate(((x_out + x_in) / 2, y, CLIP_END)))
+        hook = (cq.Workplane("XZ", origin=(0, y + w / 2, 0))
+                .polyline([(x_out, CATCH_Z), (x_out + side * HOOK, CATCH_Z), (x_out, CLIP_END)]).close().extrude(w))
+        b = b.union(arm).union(hook)
     return b
 
 def bar():
     s = (cq.Workplane("XY").center((BAR_X0 + BAR_X1) / 2, 0)
          .slot2D(BAR_X1 - BAR_X0, BAR_W).extrude(BAR_T))
     for x in list(POST_X) + list(STANDOFF_X):
-        s = s.cut(cq.Workplane("XY").center(x, 0).circle(1.4).extrude(BAR_T))
+        s = s.cut(cq.Workplane("XY").center(x, 0).circle((PIN_HOLE if x in POST_X else 2.8) / 2).extrude(BAR_T))
+    for x in POST_X:   # lead-in for the snap pins on the face towards the board
+        s = s.cut(cq.Workplane("XY").workplane(offset=BAR_T - 0.6).center(x, 0).circle(PIN_HOLE / 2)
+                  .workplane(offset=0.6).circle(PIN_HOLE / 2 + 0.6).loft())
     return s
 
 def profile():
@@ -79,11 +101,10 @@ def body():
     b = o.cut(i)
     # trim anything in front of the front face
     b = b.cut(cq.Workplane("XY").box(300, 300, 50, centered=(True, True, False)).translate((0, 0, -PLATE)))
-    # bosses for the bezel screws
-    for (x, y) in BOSS:
-        bo = cq.Workplane("XY").workplane(offset=-PLATE).center(x, y).circle(BOSS_D / 2).extrude(-12)
-        b = b.union(bo.intersect(o))
-        b = b.cut(cq.Workplane("XY").workplane(offset=-PLATE).center(x, y).circle(1.25).extrude(-11))
+    # windows the bezel's clip hooks snap into
+    for side, y, w in CLIPS:
+        b = b.cut(cq.Workplane("XY").box(WALL + 2, w + 0.6, 4.0, centered=(True, True, False))
+                  .translate((side * (W2 - WALL / 2), y, CATCH_Z - 4.0)))
     # USB slot, left wall, open at the front
     b = b.cut(cq.Workplane("XY").box(10, 13, 12, centered=(True, True, False)).translate((-W2, 0, -PLATE - 12 + 0.01)).translate((0, 0, 0)))
     # speaker guides on the right wall (speaker 30 x 20, slides in from the front)
