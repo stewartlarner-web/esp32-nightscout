@@ -3,6 +3,13 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.6 - 2026-12-26
+- Fixes the Waveshare ESP32-S3 board restarting over and over as soon as
+  the first readings arrived. The graph and reading are drawn off-screen
+  first, and TFT_eSPI left the font setting of those off-screen images
+  unset, so drawing the graph's labels crashed. The old board didn't
+  happen to crash, but now gets the same fix.
+
 ## 1.0.5 - 2026-12-20
 - Adds the Waveshare ESP32-S3-Touch-LCD-2.8 (IPS screen, capacitive touch).
   The sketch picks the board from Tools > Board, so the same download builds
