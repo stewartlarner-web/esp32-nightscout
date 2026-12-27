@@ -60,6 +60,11 @@ After choosing Wi-Fi on the screen, open the address it shows (http://...) in a 
 
 **Hold the screen for 3 seconds** any time for the setup menu: choose Wi-Fi on the screen, Wi-Fi setup with your phone, or recalibrate touch.
 
+## Turning the alarm sound off and on
+Tap the **speaker button** next to the clock. It turns red with a cross while the sound is off; tap it again to turn the sound back on. It stays off until you do, even after a power cut, and alarms still show on the screen.
+If an alarm is sounding, tap anywhere to snooze it. That quietens only that alarm for a while and leaves the sound on for the next one. At night, the first tap only wakes the screen.
+If the button doesn't respond where you tap, hold the screen for 3 seconds and choose **Calibrate**.
+
 ## Changing settings later
 Once it's on your Wi-Fi, open **http://nightscout.local** (or the address shown on the Info screen - tap the screen twice) in any browser on the same network.
 You can change the Nightscout site, token, units, alarm levels, sound, night dimming hours, brightness and flip the screen. There's also a test-sound button and a "Forget Wi-Fi" button.

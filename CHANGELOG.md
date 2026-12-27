@@ -3,6 +3,16 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.9 - 2026-12-27
+- New speaker button next to the clock on every screen: one tap turns the
+  alarm sound off, another turns it back on. It's red with a cross while the
+  sound is off, and a message confirms each change.
+- While an alarm is going, a tap anywhere still just snoozes it, and at night
+  the first tap still only wakes the screen.
+- If the touch screen was never calibrated, the first tap asks for it (three
+  crosses, once), so the button knows where you tapped.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.8 - 2026-12-27
 - MQTT messages now include `chip_temp_c`, the temperature inside the main
   chip. It isn't room temperature; see `MQTT.md`.

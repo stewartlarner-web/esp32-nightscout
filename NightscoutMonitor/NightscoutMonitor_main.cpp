@@ -6,6 +6,7 @@
 //  - First boot: join the "Nightscout-Monitor" Wi-Fi from your phone and fill
 //    in your Wi-Fi, Nightscout URL, token, units and alarm levels.
 //  - Tap the screen: switch view (Now / 24 hours / Info), or snooze an alarm.
+//  - Tap the speaker button at the top: alarm sound off / on.
 //  - Hold the screen for 3 seconds: open the setup page again.
 // ===========================================================================
 #include <Arduino.h>
@@ -83,6 +84,8 @@ static const int SCREEN_W = 320, SCREEN_H = 240;
 #define C_BAND      0x0120   // dark green target band
 #define C_ACCENT    0x05FF   // light blue
 #define C_GRID      0x3186   // dotted graph grid lines
+#define C_BTN       0x2967   // dark slate button
+#define C_BTN2      0x4A69   // lighter button (special keys)
 
 // ---- Settings --------------------------------------------------------------
 struct Settings {
@@ -303,6 +306,7 @@ const Note PAT_LOW[]   = { {1800,200},{0,120},{1800,200},{0,0} };
 const Note PAT_HIGH[]  = { {900,400},{0,100},{700,400},{0,0} };
 const Note PAT_STALE[] = { {1200,120},{0,0} };
 const Note PAT_CLICK[] = { {3000,15},{0,0} };
+const Note PAT_SOUND_ON[] = { {1000,120},{0,40},{1500,160},{0,0} };   // the speaker button turned sound on
 
 const Note* curPat = nullptr;
 int      curNote = 0;
@@ -976,6 +980,25 @@ void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
   }
 }
 
+// Speaker button, always next to the clock: slate = sound on, red with a cross = off
+const int SPK_X = 80, SPK_Y = 4, SPK_W = 38, SPK_H = 21;
+void drawSpeakerButton() {
+  uint16_t bg = cfg.sound ? C_BTN : C_RED;
+  tft.fillRoundRect(SPK_X, SPK_Y, SPK_W, SPK_H, 5, bg);
+  int x = SPK_X + 7, y = SPK_Y + SPK_H / 2;
+  tft.fillRect(x, y - 3, 5, 7, C_TEXT);
+  tft.fillTriangle(x + 3, y, x + 11, y - 8, x + 11, y + 8, C_TEXT);
+  for (int i = 0; i < 2; i++) {               // two lines thick
+    if (cfg.sound) {                          // sound waves
+      tft.drawLine(x + 15 + i, y - 3, x + 15 + i, y + 3, C_TEXT);
+      tft.drawLine(x + 20 + i, y - 6, x + 20 + i, y + 6, C_TEXT);
+    } else {
+      tft.drawLine(x + 15 + i, y - 4, x + 23 + i, y + 4, C_TEXT);
+      tft.drawLine(x + 15 + i, y + 4, x + 23 + i, y - 4, C_TEXT);
+    }
+  }
+}
+
 void drawHeader() {
   tft.fillRect(0, 0, SCREEN_W, 26, C_BG);
   tft.setTextDatum(TL_DATUM);
@@ -990,6 +1013,8 @@ void drawHeader() {
     tft.drawString("--:--", 8, 3, 4);
   }
 
+  drawSpeakerButton();
+
   // connection status
   tft.setTextDatum(TR_DATUM);
   int iconRight = SCREEN_W - 36;              // where the VPN badge ends (left of the Wi-Fi bars)
@@ -999,7 +1024,8 @@ void drawHeader() {
     iconRight = SCREEN_W - 6 - tft.textWidth("No WiFi", 2) - 6;
   } else if (everPolled && lastHttpCode != 200) {
     tft.setTextColor(C_RED, C_BG);
-    String e = lastHttpCode == 401 ? "NS: no access" : "NS error - see Info";
+    String e = lastHttpCode == 401 ? "NS: no access"
+             : cfg.wgOn && cfg.mqOn ? "NS error" : "NS error - see Info";   // short when both badges need room
     tft.drawString(e, SCREEN_W - 6, 7, 2);
     iconRight = SCREEN_W - 6 - tft.textWidth(e, 2) - 6;
   } else {
@@ -1045,22 +1071,10 @@ void drawHeader() {
     iconRight = bx - 6;
   }
 
-  // muted speaker icon
-  if (!cfg.sound) {
-    int sx = iconRight - 24, sy = 13;
-    tft.fillRect(sx, sy - 3, 5, 7, C_AMBER);
-    tft.fillTriangle(sx + 4, sy, sx + 11, sy - 7, sx + 11, sy + 7, C_AMBER);
-    tft.drawLine(sx + 14, sy - 4, sx + 22, sy + 4, C_RED);
-    tft.drawLine(sx + 14, sy + 4, sx + 22, sy - 4, C_RED);
-    tft.drawLine(sx + 15, sy - 4, sx + 23, sy + 4, C_RED);
-    tft.drawLine(sx + 15, sy + 4, sx + 23, sy - 4, C_RED);
-    iconRight = sx - 6;
-  }
-
-  // IOB / COB in the space left between the clock and the icons, shortened if it's tight
+  // IOB / COB in the space left between the speaker button and the icons, shortened if it's tight
   bool problem = WiFi.status() != WL_CONNECTED || (everPolled && lastHttpCode != 200);
   if (!problem && (!isnan(iob) || !isnan(cob))) {
-    int left = 8 + tft.textWidth("00:00", 4) + 6, room = iconRight - left;
+    int left = SPK_X + SPK_W + 6, room = iconRight - left;
     String i = isnan(iob) ? String("") : String(iob, 2) + "u", c = isnan(cob) ? String("") : String((int)lroundf(cob)) + "g";
     String mid = (i.length() ? "IOB " + i : String("")) + (i.length() && c.length() ? "   " : "") + (c.length() ? "COB " + c : String(""));
     if (tft.textWidth(mid, 2) > room) mid = i + (i.length() && c.length() ? "  " : "") + c;
@@ -1278,6 +1292,23 @@ void drawScreen() {
 }
 
 void drawAlarmBorder(bool on);
+
+// Big message for a moment after the speaker button is tapped. loop() puts the
+// normal screen back, straight away if an alarm starts.
+uint32_t noticeUntil = 0;                     // 0 = not showing
+void showSoundNotice() {
+  tft.fillRect(0, 28, SCREEN_W, SCREEN_H - 28, C_BG);
+  drawHeader();
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(cfg.sound ? C_GREEN : C_RED, C_BG);
+  tft.drawString(cfg.sound ? "Alarm sound is ON" : "Alarm sound is OFF", SCREEN_W / 2, 100, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(cfg.sound ? "Tap the speaker to turn it off" : "Alarms will only show on the screen", SCREEN_W / 2, 134, 2);
+  if (!cfg.sound) tft.drawString("Tap the speaker to turn it back on", SCREEN_W / 2, 154, 2);
+  tft.setTextDatum(TL_DATUM);
+  noticeUntil = millis() + SOUND_NOTICE_MS;
+  if (!noticeUntil) noticeUntil = 1;
+}
 
 // New data arrived: update what changed without clearing the screen.
 void drawScreenPartial() {
@@ -1526,12 +1557,36 @@ bool touchPressed() { return touch.touched(); }
 bool     touchDown = false;
 uint32_t touchStart = 0, touchUpAt = 0;
 bool     longFired = false;
+bool     tapSeen = false;                     // where the current press landed is known
+int      tapRawX = 0, tapRawY = 0;
+
+// in the on-screen setup section
+bool rawTouch(int& rx, int& ry);
+void mapTouch(int rx, int ry, int& x, int& y);
+bool touchCalibrated();
+bool calibrateTouch();
+
+void toggleSound() {
+  cfg.sound = !cfg.sound;
+  saveSettings();
+  if (cfg.sound) playPattern(PAT_SOUND_ON); else stopSound();
+  showSoundNotice();
+}
+
+// The speaker button, with a wide margin so it's easy to hit.
+bool tapOnSpeaker() {
+  if (!tapSeen || !touchCalibrated()) return false;
+  int x, y;
+  mapTouch(tapRawX, tapRawY, x, y);
+  return x >= SPK_X - 22 && x < SPK_X + SPK_W + 22 && y < SPK_Y + SPK_H + 25;
+}
 
 void handleTouch() {
   bool pressed = touchPressed();
   if (pressed && !touchDown && elapsed(touchUpAt, 120)) {
-    touchDown = true; touchStart = millis(); longFired = false;
+    touchDown = true; touchStart = millis(); longFired = false; tapSeen = false;
   } else if (pressed && touchDown) {
+    if (!tapSeen && elapsed(touchStart, 15)) tapSeen = rawTouch(tapRawX, tapRawY);   // once the press has settled
     if (!longFired && elapsed(touchStart, LONG_PRESS_MS)) {
       longFired = true;
       playPattern(PAT_CLICK);
@@ -1546,6 +1601,12 @@ void handleTouch() {
     wakeUntilMs = millis() + WAKE_SECONDS * 1000UL;
     if (alarmActive) { snoozeAlarm(); updateBacklight(); return; }
     if (wasDim) { updateBacklight(); return; } // first tap at night only wakes the screen
+    if (!touchCalibrated()) {                  // the speaker button needs to know where taps land
+      static bool asked = false;
+      if (!asked) { asked = true; calibrateTouch(); needRedraw = true; return; }
+    }
+    if (tapOnSpeaker()) { toggleSound(); return; }
+    if (noticeUntil) { noticeUntil = 0; needRedraw = true; return; }   // just closes the message
     playPattern(PAT_CLICK);
     screen = (screen + 1) % NUM_SCREENS;
     needRedraw = true;
@@ -2352,10 +2413,9 @@ void startWebUi() {
 // ---------------------------------------------------------------------------
 //  On-screen setup: touch calibration, Wi-Fi list and keyboard
 // ---------------------------------------------------------------------------
-#define C_BTN   0x2967   // dark slate button
-#define C_BTN2  0x4A69   // lighter button (special keys)
-
 struct TouchCal { bool valid; bool swap; int16_t x1, x2, y1, y3; bool flip; } tcal = { false, false, 0, 0, 0, 0, false };
+
+bool touchCalibrated() { return tcal.valid; }
 
 void loadTouchCal() {
   prefs.begin("touch", true);
@@ -2825,7 +2885,9 @@ void loop() {
   updateLed();
   mqttLoop();
 
+  if (noticeUntil && (alarmActive || !before(noticeUntil))) { noticeUntil = 0; needRedraw = true; }
   if (restartAt) { /* keep the "Restarting" message up */ }
+  else if (noticeUntil) { /* sound on/off message showing */ }
   else if (needRedraw) drawScreen();
   else if (dataChanged) drawScreenPartial();
   else if (elapsed(lastDrawMs, 20000)) {          // keep clock + "min ago" ticking

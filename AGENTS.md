@@ -87,6 +87,9 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
 - **Alarms**: urgent low, low, high, urgent high and no data (stale), with
   speaker, flashing border and LED. Tap to snooze; snoozing urgent also snoozes
   its non-urgent partner.
+- **Speaker button** (from 1.0.9): one tap next to the clock, on every screen,
+  turns the sound off or on. It must always show when the sound is off. A tap
+  during an alarm snoozes, wherever it lands; it never turns the sound off.
 - **MQTT** (from 1.0.7): all network work stays in `mqttTask`; `loop()` only
   builds the message. Send-only: don't subscribe or add remote commands
   without the user asking. With "only through the VPN" ticked it must never

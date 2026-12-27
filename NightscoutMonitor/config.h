@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.8"
+#define FW_VERSION       "1.0.9"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -105,6 +105,9 @@
 #define SNOOZE_URGENT_HIGH   30
 #define SNOOZE_HIGH          60
 #define SNOOZE_STALE         30
+
+// How long the "Alarm sound is OFF" message shows after tapping the speaker button
+#define SOUND_NOTICE_MS      2500
 
 // ---- Remote access (WireGuard VPN) ------------------------------------------
 // Needs the "WireGuard-ESP32" library (Library Manager). Set to 0 to build
