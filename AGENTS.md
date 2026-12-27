@@ -23,6 +23,7 @@ rely on it to wake them for a low. Treat every change with that in mind.
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
 | `MQTT.md` | MQTT set-up, topics and fields |
+| `dashboard/` | Web page for all the monitors, run on a home computer (Python standard library only) |
 
 ## Hardware (don't change without a reason)
 
@@ -94,6 +95,12 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   builds the message. Send-only: don't subscribe or add remote commands
   without the user asking. With "only through the VPN" ticked it must never
   fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
+- **Dashboard** (`dashboard/`): reads state from MQTT, but changes settings and
+  firmware over HTTP through the monitor's settings page, so MQTT stays
+  send-only. It depends on the `/save` form's field names, the
+  "Sends to <b>topic/state</b>" line (how it checks it has the right monitor),
+  `class=ok` messages, and the "Running version <b>" text (how it reads a
+  firmware file's version). Change those in both places.
 - **Night mode**: dims between the configured hours; a tap wakes it for
   `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
 

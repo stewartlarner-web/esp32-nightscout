@@ -21,6 +21,8 @@ network. If the monitor is somewhere else, turn on WireGuard
 then waits for the VPN and never sends over plain Wi-Fi. MQTT over TLS
 (port 8883) isn't supported.
 
+To see and manage several monitors on one web page, see `dashboard/README.md`.
+
 ## The MQ icon
 While MQTT is turned on, the top of the screen shows **MQ**: solid green when
 connected to the broker, grey outline when not.
