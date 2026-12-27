@@ -23,7 +23,7 @@ rely on it to wake them for a low. Treat every change with that in mind.
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
 | `MQTT.md` | MQTT set-up, topics and fields |
-| `dashboard/` | Web page for all the monitors, run on a home computer (Python standard library only) |
+| `dashboard/` | Web page for all the monitors, run on a home web server (plain PHP 7.4+, no extensions or database; nothing runs between page requests, so state comes from the broker's kept messages) |
 
 ## Hardware (don't change without a reason)
 

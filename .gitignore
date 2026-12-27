@@ -1,5 +1,5 @@
 build/
 *.bin
 .DS_Store
-dashboard/config.json*
-__pycache__/
+dashboard/data/*
+!dashboard/data/.htaccess

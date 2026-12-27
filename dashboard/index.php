@@ -1,3 +1,17 @@
+<?php
+require __DIR__ . '/lib.php';
+send_headers();
+$problem = setup_problem();
+$wrong = false;
+if ($problem === '' && isset($_POST['password']) && is_string($_POST['password'])) {
+    if (sign_in($_POST['password'])) {
+        header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?'), true, 303);
+        exit;
+    }
+    $wrong = true;
+}
+$in = $problem === '' && signed_in();
+?>
 <!doctype html>
 <html lang="en">
 <head>
@@ -72,6 +86,24 @@ legend{font-weight:600;padding:0 8px 0 0}
 </style>
 </head>
 <body>
+<?php if (!$in) { ?>
+<div class="wrap" style="max-width:440px">
+  <h1>Nightscout monitors</h1>
+<?php if ($problem !== '') { ?>
+  <div class="msg" style="background:var(--card)"><b>Not set up yet.</b><br><?= htmlspecialchars($problem) ?></div>
+<?php } else { ?>
+  <form method="post" class="form card">
+    <label>Password<input type="password" name="password" autocomplete="current-password" required autofocus></label>
+<?php if ($wrong) { ?>
+    <div class="msg error" role="alert" style="margin:0">That isn't the password.</div>
+<?php } ?>
+    <div><button class="main">Sign in</button></div>
+  </form>
+<?php } ?>
+</div>
+</body>
+</html>
+<?php exit; } ?>
 <div class="wrap">
   <header><h1>Nightscout monitors</h1><span class="soft" id="summary" role="status">Loading</span></header>
   <div class="banner" id="banner" role="alert" hidden></div>
@@ -114,11 +146,11 @@ function el(tag, props = {}, ...kids) {
 async function api(path, body, raw) {
   let r;
   try {
-    r = await fetch("/api/" + path, body === undefined ? {} :
+    r = await fetch("api.php?do=" + path, body === undefined ? {} :
       { method: "POST", headers: { "X-Dashboard": "1" }, body: raw ? body : JSON.stringify(body) });
-  } catch { throw new Error("Can't reach the dashboard. Is the computer it runs on still on?"); }
+  } catch { throw new Error("Can't reach the dashboard. Is its web server still on?"); }
   let j;
-  try { j = await r.json(); } catch { throw new Error(r.status === 401 ? "Please reload the page and sign in again." : "The dashboard had a problem."); }
+  try { j = await r.json(); } catch { throw Object.assign(new Error(`The web server had a problem (${r.status}).`), { kind: "server" }); }
   if (!r.ok) throw Object.assign(new Error(j.error), { kind: j.kind });
   return j;
 }
@@ -226,7 +258,7 @@ function askPassword(m, why, then) {
     ev.preventDefault();
     try { await api("monitor", { id: m.id, password: pw.value }); then(); } catch (e) { ev.target.append(note(e.message, true)); }
   } }, el("label", {}, "The password you set on that monitor's own settings page", pw),
-    el("p", { className: "soft" }, "It's saved on the computer running this dashboard."),
+    el("p", { className: "soft" }, "It's saved on the web server running this page."),
     el("div", { className: "buttons", style: "margin:0" }, el("button", { className: "main" }, "Continue"), el("button", { type: "button", onclick: close }, "Cancel"))));
   pw.focus();
 }
@@ -235,7 +267,7 @@ async function settings(id, saved) {
   const m = find(id);
   const turn = show(m.name + ": settings", note("Asking the monitor"), closeRow());
   try {
-    const got = saved || await api("settings?id=" + encodeURIComponent(id));
+    const got = saved || await api("settings&id=" + encodeURIComponent(id));
     if (turn === shown) settingsForm(m, got);
   } catch (e) {
     if (turn !== shown) return;
@@ -325,24 +357,25 @@ function details(id) {
 }
 
 // ---- firmware ----
-let fwSig = "";
+let fwSig = "", steps = [], busy = false;
 function drawFirmware() {
-  const u = data.firmware;
+  const file = data.file;
   $("fw").hidden = !data.monitors.length;
-  $("fwfile").disabled = u.busy;
-  const match = u.file ? data.monitors.filter(m => m.state.board === u.file.board) : [];
-  const sig = JSON.stringify([u, match.map(m => [m.id, m.name, m.link, m.state.version, m.state.alarm])]);
+  $("fwfile").disabled = busy;
+  const match = file ? data.monitors.filter(m => m.state.board === file.board) : [];
+  const sig = JSON.stringify([file, steps, busy, match.map(m => [m.id, m.name, m.link, m.state.version])]);
   if (sig === fwSig) return;
   fwSig = sig;
-  if (u.file) $("fwinfo").textContent = `Version ${u.file.version} for the ${u.file.board} board.` + (!match.length ? " None of your monitors use that board." : u.steps.length && !u.busy ? " To update more monitors, choose the file again." : "");
-  const picked = new Set([...$("fwlist").querySelectorAll("input:checked")].map(b => b.value));
-  $("fwlist").replaceChildren(...(u.steps.length
-    ? u.steps.map(s => el("div", {}, el("b", {}, s.name), el("div", { className: s.result, role: "status" }, s.text)))
+  if (file) $("fwinfo").textContent = `Version ${file.version} for the ${file.board} board.` + (!match.length ? " None of your monitors use that board."
+    : busy ? " Keep this page open until it finishes." : steps.length ? " To update more monitors, choose the file again." : "");
+  const picked = new Set(chosen());
+  $("fwlist").replaceChildren(...(steps.length
+    ? steps.map(s => el("div", {}, el("b", {}, s.name), el("div", { className: s.result, role: "status" }, s.text)))
     : match.map(m => el("label", { className: "pick" },
       el("input", { type: "checkbox", value: m.id, checked: picked.has(m.id) && m.link === "online", disabled: m.link !== "online", onchange: count }),
       el("span", { style: "color:var(--ink);font-size:16px" }, m.name),
-      el("span", { className: "soft" }, m.link !== "online" ? "Not online" : m.state.version === u.file.version ? `Already on ${m.state.version}` : `Now on ${m.state.version}`)))));
-  $("fwgo").hidden = !match.length || u.steps.length > 0;
+      el("span", { className: "soft" }, m.link !== "online" ? "Not online" : m.state.version === file.version ? `Already on ${m.state.version}` : `Now on ${m.state.version}`)))));
+  $("fwgo").hidden = !match.length || steps.length > 0;
   count();
 }
 const chosen = () => [...$("fwlist").querySelectorAll("input:checked")].map(b => b.value);
@@ -353,20 +386,58 @@ function count() {
 }
 const fwError = t => { $("fwerr").hidden = !t; $("fwerr").textContent = t; };
 $("fwfile").addEventListener("change", async ev => {
-  const file = ev.target.files[0];
+  const file = ev.target.files[0], size = 512 * 1024;
   if (!file) return;
   fwError("");
-  try { await api("firmware", file, true); } catch (e) { fwError(e.message); }
+  $("fwfile").disabled = true;
+  try {
+    if (file.size > 16 * 1024 * 1024) throw new Error("That file is too big for the monitors.");
+    const upload = [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, "0")).join("");
+    for (let n = 0; n === 0 || n * size < file.size; n++)
+      await api(`firmware&upload=${upload}&piece=${n}` + ((n + 1) * size >= file.size ? "&last=1" : ""), file.slice(n * size, (n + 1) * size), true);
+    steps = [];
+  } catch (e) { fwError(e.message); }
   ev.target.value = "";
+  $("fwfile").disabled = false;
   refresh();
 });
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+// Sends the file to one monitor, then waits for MQTT to say it's back on the new version
+async function updateOne(step, version) {
+  const tell = text => { step.text = text; drawFirmware(); };
+  step.result = "running";
+  tell("Sending. This can take a minute. Don't unplug it");
+  await refresh();
+  const began = data.now;
+  // A web server that gave up waiting (kind "server") may still have sent it all, so let MQTT decide
+  try { await api("update", { id: step.id, version }); } catch (e) { if (e.kind !== "server") throw e; }
+  tell("Restarting");
+  for (const end = Date.now() + 180000; Date.now() < end; await pause(3000)) {
+    await refresh();
+    const m = find(step.id);
+    if (!fresh || !m || m.link !== "online" || m.started == null || m.started < began) continue;
+    if (m.state.version !== version) throw new Error(`It restarted but is still on ${m.state.version}.`);
+    step.result = "done";
+    return tell(`Now on ${version}`);
+  }
+  throw new Error("The monitor hasn't come back on MQTT with the new version. Check its screen.");
+}
 $("fwbtn").addEventListener("click", async () => {
-  const ids = chosen(), v = data.firmware.file.version;
-  if (!confirm(`Install version ${v} on ${ids.map(i => find(i).name).join(", ")}? Don't unplug them until it finishes.`)) return;
+  const ids = chosen(), v = data.file.version;
+  if (!confirm(`Install version ${v} on ${ids.map(i => find(i).name).join(", ")}? Don't unplug them, and keep this page open, until it finishes.`)) return;
   fwError("");
-  try { await api("update", { ids }); } catch (e) { fwError(e.message); }
+  steps = ids.map(id => ({ id, name: find(id).name, result: "waiting", text: "Waiting" }));
+  busy = true;
+  let failed = false;
+  for (const step of steps) {
+    if (failed) { step.result = "skipped"; step.text = "Not started, because the one before had a problem"; continue; }
+    try { await updateOne(step, v); } catch (e) { failed = true; step.result = "failed"; step.text = e.message; }
+  }
+  busy = false;
   refresh();
 });
+addEventListener("beforeunload", ev => { if (busy) ev.preventDefault(); });
 refresh();
 </script>
 </body>
