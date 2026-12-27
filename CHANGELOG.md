@@ -3,6 +3,18 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.8 - 2026-12-27
+- MQTT messages now include `chip_temp_c`, the temperature inside the main
+  chip. It isn't room temperature; see `MQTT.md`.
+- Also new in the messages: 24-hour average and time in range, start time,
+  alarm count and last alarm, Wi-Fi drops and channel, Nightscout failures and
+  reason, time since the last good fetch, largest free memory block, and
+  battery voltage on the Waveshare board.
+- An **MQ** icon at the top of the screen shows the MQTT connection: green when
+  connected, grey outline when not. IOB and COB lose their labels when the
+  icons leave too little room.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.7 - 2026-12-27
 - New: MQTT status messages, set up on the settings page. Sends the sound
   mute state, uptime, alarm, latest reading, Wi-Fi, VPN, memory and firmware

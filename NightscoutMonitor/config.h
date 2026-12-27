@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.7"
+#define FW_VERSION       "1.0.8"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -35,6 +35,8 @@
 #define I2S_DOUT_PIN     47
 #define I2S_SAMPLE_RATE  44100
 #define I2S_VOLUME       30000  // square-wave level, max 32767
+#define BATTERY_PIN      8      // battery voltage, through a divide-by-3
+#define BATTERY_SCALE    (3.0f / 0.990476f)   // from Waveshare's own demo
 #define POWER_HOLD_PIN   7      // HIGH keeps the board on when running from a battery
 
 #define LED_ENABLED      0      // no RGB LED on this board

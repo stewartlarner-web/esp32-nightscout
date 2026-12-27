@@ -122,6 +122,7 @@ extern bool firstRunHint;
 bool wgConnected();
 String wgStatusText();
 String mqttStatusText();
+bool mqttConnected();
 String mqttBase();
 
 // ---- Readings ---------------------------------------------------------------
@@ -136,6 +137,7 @@ float iob = NAN, cob = NAN;
 // ---- Status -----------------------------------------------------------------
 int      lastHttpCode = 0;
 uint32_t lastPollMs = 0, lastFullMs = 0, lastOkMs = 0;
+uint32_t nsFailCount = 0, wifiDropCount = 0;  // since start-up, for MQTT
 bool     everPolled = false;
 uint32_t lastNewReadingMs = 0;   // millis() when the newest reading last changed
 uint32_t dataWaitStartMs = 0;    // millis() when we started waiting for a first reading
@@ -154,6 +156,8 @@ bool     alarmSoundedOnce[AL_COUNT] = {false};
 AlarmLvl alarmLevel = AL_NONE;
 bool     alarmActive = false;      // level set and not snoozed
 bool     flashOn = false;
+uint32_t alarmCount = 0, lastAlarmTime = 0;   // since start-up, for MQTT
+AlarmLvl lastAlarm = AL_NONE;
 uint32_t lastFlashMs = 0;
 
 // ---- Backlight --------------------------------------------------------------
@@ -986,17 +990,6 @@ void drawHeader() {
     tft.drawString("--:--", 8, 3, 4);
   }
 
-  // IOB / COB
-  String mid;
-  if (!isnan(iob)) mid += "IOB " + String(iob, 2) + "u";
-  if (!isnan(cob)) { if (mid.length()) mid += "   "; mid += "COB " + String((int)lroundf(cob)) + "g"; }
-  bool problem = WiFi.status() != WL_CONNECTED || (everPolled && lastHttpCode != 200);
-  if (!problem) {
-    tft.setTextColor(C_ACCENT, C_BG);
-    tft.setTextDatum(TC_DATUM);
-    tft.drawString(mid, cfg.wgOn ? 162 : 172, 7, 2);
-  }
-
   // connection status
   tft.setTextDatum(TR_DATUM);
   int iconRight = SCREEN_W - 36;              // where the VPN badge ends (left of the Wi-Fi bars)
@@ -1036,6 +1029,22 @@ void drawHeader() {
     iconRight = bx - 6;
   }
 
+  // MQTT badge, same colours as the VPN one
+  if (cfg.mqOn) {
+    const int bw = 26, bh = 18, by = 4;
+    int bx = iconRight - bw;
+    tft.setTextDatum(MC_DATUM);
+    if (mqttConnected()) {
+      tft.fillRoundRect(bx, by, bw, bh, 4, C_GREEN);
+      tft.setTextColor(C_BG, C_GREEN);
+    } else {
+      tft.drawRoundRect(bx, by, bw, bh, 4, C_DIM);
+      tft.setTextColor(C_DIM, C_BG);
+    }
+    tft.drawString("MQ", bx + bw / 2, by + bh / 2 + 1, 2);
+    iconRight = bx - 6;
+  }
+
   // muted speaker icon
   if (!cfg.sound) {
     int sx = iconRight - 24, sy = 13;
@@ -1045,6 +1054,21 @@ void drawHeader() {
     tft.drawLine(sx + 14, sy + 4, sx + 22, sy - 4, C_RED);
     tft.drawLine(sx + 15, sy - 4, sx + 23, sy + 4, C_RED);
     tft.drawLine(sx + 15, sy + 4, sx + 23, sy - 4, C_RED);
+    iconRight = sx - 6;
+  }
+
+  // IOB / COB in the space left between the clock and the icons, shortened if it's tight
+  bool problem = WiFi.status() != WL_CONNECTED || (everPolled && lastHttpCode != 200);
+  if (!problem && (!isnan(iob) || !isnan(cob))) {
+    int left = 8 + tft.textWidth("00:00", 4) + 6, room = iconRight - left;
+    String i = isnan(iob) ? String("") : String(iob, 2) + "u", c = isnan(cob) ? String("") : String((int)lroundf(cob)) + "g";
+    String mid = (i.length() ? "IOB " + i : String("")) + (i.length() && c.length() ? "   " : "") + (c.length() ? "COB " + c : String(""));
+    if (tft.textWidth(mid, 2) > room) mid = i + (i.length() && c.length() ? "  " : "") + c;
+    if (tft.textWidth(mid, 2) <= room) {
+      tft.setTextColor(C_ACCENT, C_BG);
+      tft.setTextDatum(TC_DATUM);
+      tft.drawString(mid, left + room / 2, 7, 2);
+    }
   }
   tft.setTextDatum(TL_DATUM);
   tft.drawFastHLine(0, 27, SCREEN_W, C_DARK);
@@ -1155,19 +1179,26 @@ void drawNowScreen(bool clear = true) {
   drawGraph(0, 142, SCREEN_W, 98, GRAPH_HOURS, 2);
 }
 
+struct DayStats { int n = 0, inRange = 0, low = 0, high = 0; long sum = 0; };
+DayStats dayStats() {
+  DayStats d;
+  uint32_t tStart = timeValid() ? nowEpoch() - 24 * 3600 : 0;
+  for (int i = 0; i < histCount; i++) {
+    if (hist[i].t < tStart) continue;
+    int s = hist[i].sgv; d.n++; d.sum += s;
+    if (s < cfg.low) d.low++; else if (s > cfg.high) d.high++; else d.inRange++;
+  }
+  return d;
+}
+
 void draw24hScreen(bool clear = true) {
   if (clear) tft.fillScreen(C_BG);
   else tft.fillRect(0, 28, SCREEN_W, 82, C_BG);  // just the stats; the graph replaces itself
   drawHeader();
 
   // stats over last 24h
-  uint32_t tStart = timeValid() ? nowEpoch() - 24 * 3600 : 0;
-  int n = 0, inR = 0, lo = 0, hi = 0; long sum = 0;
-  for (int i = 0; i < histCount; i++) {
-    if (hist[i].t < tStart) continue;
-    int s = hist[i].sgv; n++; sum += s;
-    if (s < cfg.low) lo++; else if (s > cfg.high) hi++; else inR++;
-  }
+  DayStats d = dayStats();
+  int n = d.n, inR = d.inRange, lo = d.low, hi = d.high; long sum = d.sum;
 
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString("Last 24 hours", 10, 32, 2);
@@ -1319,6 +1350,11 @@ void updateAlarm() {
   AlarmLvl lvl = computeLevel();
   bool active = lvl != AL_NONE && !before(snoozeUntil[lvl]);
 
+  if (active && lvl != alarmLevel) {            // the same alarm coming back after a snooze isn't counted again
+    alarmCount++;
+    lastAlarm = lvl;
+    lastAlarmTime = timeValid() ? nowEpoch() : 0;
+  }
   if (lvl != alarmLevel || active != alarmActive) {
     if (active && (!alarmActive || lvl != alarmLevel)) {
       screen = 0;                               // jump to the main view
@@ -1695,6 +1731,8 @@ String mqttStatusText() {
   return "";
 }
 
+bool mqttConnected() { return mqttState == MQ_CONNECTED; }
+
 // The tunnel's network interface name, e.g. "wg0"
 String wgIfName() {
   for (struct netif* n = netif_list; n; n = n->next)
@@ -1784,6 +1822,20 @@ const char* resetReasonText() {
   }
 }
 
+// Temperature inside the main chip in °C, NAN if it can't be read. This is not
+// room temperature: the chip runs warmer.
+float chipTemperature() {
+  float t = temperatureRead();
+#if !BOARD_WAVESHARE_S3
+  // An ESP32 whose sensor doesn't work always says 53.33 (raw value 128), so
+  // don't believe that until it has given some other reading.
+  static bool works = false;
+  if (fabsf(t - 53.33f) > 0.1f) works = true;
+  if (!works) return NAN;
+#endif
+  return t > -40 && t < 125 ? t : NAN;
+}
+
 String mqttStateJson() {
   static const char* TRENDS[] = { "", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown" };
   static const char* VIEWS[NUM_SCREENS] = { "now", "24h", "info" };
@@ -1791,6 +1843,7 @@ String mqttStateJson() {
   j["version"] = FW_VERSION;
   j["board"] = BOARD_WAVESHARE_S3 ? "ESP32-S3-Touch-LCD-2.8" : "ESP32-32E";
   j["uptime_s"] = (uint32_t)(esp_timer_get_time() / 1000000);
+  if (timeValid()) j["started_at"] = nowEpoch() - (uint32_t)(esp_timer_get_time() / 1000000);
   j["last_restart"] = resetReasonText();
   j["muted"] = !cfg.sound;
   if (soundFault) j["sound_fault"] = true;
@@ -1799,6 +1852,11 @@ String mqttStateJson() {
   bool snoozed = alarmLevel != AL_NONE && !alarmActive;
   j["alarm_snoozed"] = snoozed;
   j["snooze_left_s"] = snoozed && before(snoozeUntil[alarmLevel]) ? (snoozeUntil[alarmLevel] - millis()) / 1000 : 0;
+  j["alarm_count"] = alarmCount;
+  if (lastAlarm != AL_NONE) {
+    j["last_alarm"] = ALARM_NAMES[lastAlarm];
+    if (lastAlarmTime) j["last_alarm_time"] = lastAlarmTime;
+  }
 
   int age = ageMinutes();
   if (age >= 0) j["reading_age_min"] = age; else j["reading_age_min"] = nullptr;
@@ -1819,19 +1877,40 @@ String mqttStateJson() {
     }
     if (!isnan(iob)) j["iob"] = serialized(String(iob, 2));
     if (!isnan(cob)) j["cob"] = (int)lroundf(cob);
+    DayStats d = dayStats();                  // the same numbers as the 24-hour screen
+    j["readings_24h"] = d.n;
+    if (d.n) {
+      j["average_24h"] = serialized(fmtBg(d.sum / d.n));
+      j["in_range_pct"] = d.inRange * 100 / d.n;
+      j["low_pct"] = d.low * 100 / d.n;
+      j["high_pct"] = d.high * 100 / d.n;
+    }
   }
 
   j["nightscout_ok"] = everPolled && lastHttpCode == 200;
   j["nightscout_code"] = lastHttpCode;
+  if (everPolled && lastHttpCode != 200) j["nightscout_error"] = lastError;
+  if (lastOkMs) j["last_fetch_s"] = (millis() - lastOkMs) / 1000; else j["last_fetch_s"] = nullptr;
+  j["nightscout_failures"] = nsFailCount;
   j["wifi_ssid"] = WiFi.SSID();
   j["wifi_rssi"] = WiFi.RSSI();
+  j["wifi_channel"] = WiFi.channel();
+  j["wifi_drops"] = wifiDropCount;
+  j["mqtt_reconnects"] = mqttConnects ? mqttConnects - 1 : 0;
   j["ip"] = WiFi.localIP().toString();
   j["vpn"] = !cfg.wgOn ? "off" : wgConnected() ? "connected" : "not connected";
   j["brightness"] = currentBrightness;
   j["night_dimmed"] = isDimmed;
   j["view"] = VIEWS[screen];
+  float temp = chipTemperature();
+  if (isnan(temp)) j["chip_temp_c"] = nullptr;
+  else j["chip_temp_c"] = serialized(String(temp, 1));
   j["free_heap"] = ESP.getFreeHeap();
   j["min_free_heap"] = ESP.getMinFreeHeap();
+  j["largest_free_block"] = ESP.getMaxAllocHeap();
+#if BOARD_WAVESHARE_S3
+  j["battery_v"] = serialized(String(analogReadMilliVolts(BATTERY_PIN) * BATTERY_SCALE / 1000.0f, 2));
+#endif
   String out; serializeJson(j, out);
   return out;
 }
@@ -2716,6 +2795,13 @@ void loop() {
   static bool lastVpn = false;
   bool vpnNow = wgConnected();
   if (vpnNow != lastVpn) { lastVpn = vpnNow; if (!needRedraw) drawHeader(); }
+  static bool lastMqtt = false;
+  bool mqttNow = mqttConnected();
+  if (mqttNow != lastMqtt) { lastMqtt = mqttNow; if (!needRedraw && !restartAt) drawHeader(); }
+  static bool lastWifi = false;
+  bool wifiNow = WiFi.status() == WL_CONNECTED;
+  if (lastWifi && !wifiNow) wifiDropCount++;
+  lastWifi = wifiNow;
   if (restartAt && !before(restartAt)) ESP.restart();
 
   if (!job.running && WiFi.status() == WL_CONNECTED && cfg.url.length() &&
@@ -2728,6 +2814,7 @@ void loop() {
     if (WiFi.status() != WL_CONNECTED || cfg.url.isEmpty()) job.running = false;
     else if (fetchStep()) {
       everPolled = true;
+      if (lastHttpCode != 200) nsFailCount++;
       lastPollMs = millis();
       if (lastPollMs == 0) lastPollMs = 1;
     }
