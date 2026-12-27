@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.6"
+#define FW_VERSION       "1.0.9"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -35,6 +35,8 @@
 #define I2S_DOUT_PIN     47
 #define I2S_SAMPLE_RATE  44100
 #define I2S_VOLUME       30000  // square-wave level, max 32767
+#define BATTERY_PIN      8      // battery voltage, through a divide-by-3
+#define BATTERY_SCALE    (3.0f / 0.990476f)   // from Waveshare's own demo
 #define POWER_HOLD_PIN   7      // HIGH keeps the board on when running from a battery
 
 #define LED_ENABLED      0      // no RGB LED on this board
@@ -104,9 +106,17 @@
 #define SNOOZE_HIGH          60
 #define SNOOZE_STALE         30
 
+// How long the "Alarm sound is OFF" message shows after tapping the speaker button
+#define SOUND_NOTICE_MS      2500
+
 // ---- Remote access (WireGuard VPN) ------------------------------------------
 // Needs the "WireGuard-ESP32" library (Library Manager). Set to 0 to build
 // without it. The VPN itself is switched on and set up on the settings page.
 #define ENABLE_WIREGUARD     1
 #define WG_KEEPALIVE_SECONDS 25        // keeps the tunnel open through NAT
 #define WG_TUNNEL_MASK       "255.255.255.0"
+
+// ---- MQTT status messages ----------------------------------------------------
+// Switched on and set up on the settings page. Changes to the sound, alarm or
+// reading are sent straight away; everything else goes this often.
+#define MQTT_INTERVAL_MS     60000UL

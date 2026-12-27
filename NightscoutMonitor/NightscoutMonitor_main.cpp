@@ -6,6 +6,7 @@
 //  - First boot: join the "Nightscout-Monitor" Wi-Fi from your phone and fill
 //    in your Wi-Fi, Nightscout URL, token, units and alarm levels.
 //  - Tap the screen: switch view (Now / 24 hours / Info), or snooze an alarm.
+//  - Tap the speaker button at the top: alarm sound off / on.
 //  - Hold the screen for 3 seconds: open the setup page again.
 // ===========================================================================
 #include <Arduino.h>
@@ -18,6 +19,7 @@
 #include <TFT_eSPI.h>
 #include <SPI.h>
 #include "config.h"
+#include "mqtt.h"
 #if BOARD_WAVESHARE_S3
   #include <Wire.h>
   #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -82,6 +84,8 @@ static const int SCREEN_W = 320, SCREEN_H = 240;
 #define C_BAND      0x0120   // dark green target band
 #define C_ACCENT    0x05FF   // light blue
 #define C_GRID      0x3186   // dotted graph grid lines
+#define C_BTN       0x2967   // dark slate button
+#define C_BTN2      0x4A69   // lighter button (special keys)
 
 // ---- Settings --------------------------------------------------------------
 struct Settings {
@@ -98,6 +102,11 @@ struct Settings {
   bool   wgOn;                               // WireGuard VPN
   String wgPriv, wgAddr, wgGw, wgPeerPub, wgHost;
   int    wgPort;
+  bool   mqOn;                               // MQTT status messages
+  String mqHost, mqUser, mqPass, mqTopic;    // topic blank = automatic
+  int    mqPort;
+  bool   mqVpn;                              // send only through the WireGuard tunnel
+  bool   mqBg;                               // include glucose readings
 } cfg;
 
 WebServer server(80);
@@ -115,6 +124,9 @@ void setupMenu();
 extern bool firstRunHint;
 bool wgConnected();
 String wgStatusText();
+String mqttStatusText();
+bool mqttConnected();
+String mqttBase();
 
 // ---- Readings ---------------------------------------------------------------
 enum Dir : uint8_t { D_NONE, D_DOUBLEUP, D_UP, D_45UP, D_FLAT, D_45DOWN, D_DOWN, D_DOUBLEDOWN };
@@ -128,6 +140,7 @@ float iob = NAN, cob = NAN;
 // ---- Status -----------------------------------------------------------------
 int      lastHttpCode = 0;
 uint32_t lastPollMs = 0, lastFullMs = 0, lastOkMs = 0;
+uint32_t nsFailCount = 0, wifiDropCount = 0;  // since start-up, for MQTT
 bool     everPolled = false;
 uint32_t lastNewReadingMs = 0;   // millis() when the newest reading last changed
 uint32_t dataWaitStartMs = 0;    // millis() when we started waiting for a first reading
@@ -146,6 +159,8 @@ bool     alarmSoundedOnce[AL_COUNT] = {false};
 AlarmLvl alarmLevel = AL_NONE;
 bool     alarmActive = false;      // level set and not snoozed
 bool     flashOn = false;
+uint32_t alarmCount = 0, lastAlarmTime = 0;   // since start-up, for MQTT
+AlarmLvl lastAlarm = AL_NONE;
 uint32_t lastFlashMs = 0;
 
 // ---- Backlight --------------------------------------------------------------
@@ -291,6 +306,7 @@ const Note PAT_LOW[]   = { {1800,200},{0,120},{1800,200},{0,0} };
 const Note PAT_HIGH[]  = { {900,400},{0,100},{700,400},{0,0} };
 const Note PAT_STALE[] = { {1200,120},{0,0} };
 const Note PAT_CLICK[] = { {3000,15},{0,0} };
+const Note PAT_SOUND_ON[] = { {1000,120},{0,40},{1500,160},{0,0} };   // the speaker button turned sound on
 
 const Note* curPat = nullptr;
 int      curNote = 0;
@@ -433,6 +449,14 @@ void loadSettings() {
   cfg.wgPeerPub  = prefs.getString("wgpub", "");
   cfg.wgHost     = prefs.getString("wghost", "");
   cfg.wgPort     = prefs.getInt("wgport", 13231);
+  cfg.mqOn       = prefs.getBool("mqon", false);
+  cfg.mqHost     = prefs.getString("mqhost", "");
+  cfg.mqPort     = prefs.getInt("mqport", 1883);
+  cfg.mqUser     = prefs.getString("mquser", "");
+  cfg.mqPass     = prefs.getString("mqpass", "");
+  cfg.mqTopic    = prefs.getString("mqtopic", "");
+  cfg.mqVpn      = prefs.getBool("mqvpn", false);
+  cfg.mqBg       = prefs.getBool("mqbg", true);
   prefs.end();
 }
 
@@ -460,6 +484,14 @@ void saveSettings() {
   prefs.putString("wgpub", cfg.wgPeerPub);
   prefs.putString("wghost", cfg.wgHost);
   prefs.putInt("wgport", cfg.wgPort);
+  prefs.putBool("mqon", cfg.mqOn);
+  prefs.putString("mqhost", cfg.mqHost);
+  prefs.putInt("mqport", cfg.mqPort);
+  prefs.putString("mquser", cfg.mqUser);
+  prefs.putString("mqpass", cfg.mqPass);
+  prefs.putString("mqtopic", cfg.mqTopic);
+  prefs.putBool("mqvpn", cfg.mqVpn);
+  prefs.putBool("mqbg", cfg.mqBg);
   prefs.end();
 }
 
@@ -948,6 +980,25 @@ void drawGraph(int gx, int gy, int gw, int gh, int hours, int dotR) {
   }
 }
 
+// Speaker button, always next to the clock: slate = sound on, red with a cross = off
+const int SPK_X = 80, SPK_Y = 4, SPK_W = 38, SPK_H = 21;
+void drawSpeakerButton() {
+  uint16_t bg = cfg.sound ? C_BTN : C_RED;
+  tft.fillRoundRect(SPK_X, SPK_Y, SPK_W, SPK_H, 5, bg);
+  int x = SPK_X + 7, y = SPK_Y + SPK_H / 2;
+  tft.fillRect(x, y - 3, 5, 7, C_TEXT);
+  tft.fillTriangle(x + 3, y, x + 11, y - 8, x + 11, y + 8, C_TEXT);
+  for (int i = 0; i < 2; i++) {               // two lines thick
+    if (cfg.sound) {                          // sound waves
+      tft.drawLine(x + 15 + i, y - 3, x + 15 + i, y + 3, C_TEXT);
+      tft.drawLine(x + 20 + i, y - 6, x + 20 + i, y + 6, C_TEXT);
+    } else {
+      tft.drawLine(x + 15 + i, y - 4, x + 23 + i, y + 4, C_TEXT);
+      tft.drawLine(x + 15 + i, y + 4, x + 23 + i, y - 4, C_TEXT);
+    }
+  }
+}
+
 void drawHeader() {
   tft.fillRect(0, 0, SCREEN_W, 26, C_BG);
   tft.setTextDatum(TL_DATUM);
@@ -962,16 +1013,7 @@ void drawHeader() {
     tft.drawString("--:--", 8, 3, 4);
   }
 
-  // IOB / COB
-  String mid;
-  if (!isnan(iob)) mid += "IOB " + String(iob, 2) + "u";
-  if (!isnan(cob)) { if (mid.length()) mid += "   "; mid += "COB " + String((int)lroundf(cob)) + "g"; }
-  bool problem = WiFi.status() != WL_CONNECTED || (everPolled && lastHttpCode != 200);
-  if (!problem) {
-    tft.setTextColor(C_ACCENT, C_BG);
-    tft.setTextDatum(TC_DATUM);
-    tft.drawString(mid, cfg.wgOn ? 162 : 172, 7, 2);
-  }
+  drawSpeakerButton();
 
   // connection status
   tft.setTextDatum(TR_DATUM);
@@ -982,7 +1024,8 @@ void drawHeader() {
     iconRight = SCREEN_W - 6 - tft.textWidth("No WiFi", 2) - 6;
   } else if (everPolled && lastHttpCode != 200) {
     tft.setTextColor(C_RED, C_BG);
-    String e = lastHttpCode == 401 ? "NS: no access" : "NS error - see Info";
+    String e = lastHttpCode == 401 ? "NS: no access"
+             : cfg.wgOn && cfg.mqOn ? "NS error" : "NS error - see Info";   // short when both badges need room
     tft.drawString(e, SCREEN_W - 6, 7, 2);
     iconRight = SCREEN_W - 6 - tft.textWidth(e, 2) - 6;
   } else {
@@ -1012,15 +1055,34 @@ void drawHeader() {
     iconRight = bx - 6;
   }
 
-  // muted speaker icon
-  if (!cfg.sound) {
-    int sx = iconRight - 24, sy = 13;
-    tft.fillRect(sx, sy - 3, 5, 7, C_AMBER);
-    tft.fillTriangle(sx + 4, sy, sx + 11, sy - 7, sx + 11, sy + 7, C_AMBER);
-    tft.drawLine(sx + 14, sy - 4, sx + 22, sy + 4, C_RED);
-    tft.drawLine(sx + 14, sy + 4, sx + 22, sy - 4, C_RED);
-    tft.drawLine(sx + 15, sy - 4, sx + 23, sy + 4, C_RED);
-    tft.drawLine(sx + 15, sy + 4, sx + 23, sy - 4, C_RED);
+  // MQTT badge, same colours as the VPN one
+  if (cfg.mqOn) {
+    const int bw = 26, bh = 18, by = 4;
+    int bx = iconRight - bw;
+    tft.setTextDatum(MC_DATUM);
+    if (mqttConnected()) {
+      tft.fillRoundRect(bx, by, bw, bh, 4, C_GREEN);
+      tft.setTextColor(C_BG, C_GREEN);
+    } else {
+      tft.drawRoundRect(bx, by, bw, bh, 4, C_DIM);
+      tft.setTextColor(C_DIM, C_BG);
+    }
+    tft.drawString("MQ", bx + bw / 2, by + bh / 2 + 1, 2);
+    iconRight = bx - 6;
+  }
+
+  // IOB / COB in the space left between the speaker button and the icons, shortened if it's tight
+  bool problem = WiFi.status() != WL_CONNECTED || (everPolled && lastHttpCode != 200);
+  if (!problem && (!isnan(iob) || !isnan(cob))) {
+    int left = SPK_X + SPK_W + 6, room = iconRight - left;
+    String i = isnan(iob) ? String("") : String(iob, 2) + "u", c = isnan(cob) ? String("") : String((int)lroundf(cob)) + "g";
+    String mid = (i.length() ? "IOB " + i : String("")) + (i.length() && c.length() ? "   " : "") + (c.length() ? "COB " + c : String(""));
+    if (tft.textWidth(mid, 2) > room) mid = i + (i.length() && c.length() ? "  " : "") + c;
+    if (tft.textWidth(mid, 2) <= room) {
+      tft.setTextColor(C_ACCENT, C_BG);
+      tft.setTextDatum(TC_DATUM);
+      tft.drawString(mid, left + room / 2, 7, 2);
+    }
   }
   tft.setTextDatum(TL_DATUM);
   tft.drawFastHLine(0, 27, SCREEN_W, C_DARK);
@@ -1131,19 +1193,26 @@ void drawNowScreen(bool clear = true) {
   drawGraph(0, 142, SCREEN_W, 98, GRAPH_HOURS, 2);
 }
 
+struct DayStats { int n = 0, inRange = 0, low = 0, high = 0; long sum = 0; };
+DayStats dayStats() {
+  DayStats d;
+  uint32_t tStart = timeValid() ? nowEpoch() - 24 * 3600 : 0;
+  for (int i = 0; i < histCount; i++) {
+    if (hist[i].t < tStart) continue;
+    int s = hist[i].sgv; d.n++; d.sum += s;
+    if (s < cfg.low) d.low++; else if (s > cfg.high) d.high++; else d.inRange++;
+  }
+  return d;
+}
+
 void draw24hScreen(bool clear = true) {
   if (clear) tft.fillScreen(C_BG);
   else tft.fillRect(0, 28, SCREEN_W, 82, C_BG);  // just the stats; the graph replaces itself
   drawHeader();
 
   // stats over last 24h
-  uint32_t tStart = timeValid() ? nowEpoch() - 24 * 3600 : 0;
-  int n = 0, inR = 0, lo = 0, hi = 0; long sum = 0;
-  for (int i = 0; i < histCount; i++) {
-    if (hist[i].t < tStart) continue;
-    int s = hist[i].sgv; n++; sum += s;
-    if (s < cfg.low) lo++; else if (s > cfg.high) hi++; else inR++;
-  }
+  DayStats d = dayStats();
+  int n = d.n, inR = d.inRange, lo = d.low, hi = d.high; long sum = d.sum;
 
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString("Last 24 hours", 10, 32, 2);
@@ -1224,6 +1293,23 @@ void drawScreen() {
 
 void drawAlarmBorder(bool on);
 
+// Big message for a moment after the speaker button is tapped. loop() puts the
+// normal screen back, straight away if an alarm starts.
+uint32_t noticeUntil = 0;                     // 0 = not showing
+void showSoundNotice() {
+  tft.fillRect(0, 28, SCREEN_W, SCREEN_H - 28, C_BG);
+  drawHeader();
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(cfg.sound ? C_GREEN : C_RED, C_BG);
+  tft.drawString(cfg.sound ? "Alarm sound is ON" : "Alarm sound is OFF", SCREEN_W / 2, 100, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(cfg.sound ? "Tap the speaker to turn it off" : "Alarms will only show on the screen", SCREEN_W / 2, 134, 2);
+  if (!cfg.sound) tft.drawString("Tap the speaker to turn it back on", SCREEN_W / 2, 154, 2);
+  tft.setTextDatum(TL_DATUM);
+  noticeUntil = millis() + SOUND_NOTICE_MS;
+  if (!noticeUntil) noticeUntil = 1;
+}
+
 // New data arrived: update what changed without clearing the screen.
 void drawScreenPartial() {
   switch (screen) {
@@ -1295,6 +1381,11 @@ void updateAlarm() {
   AlarmLvl lvl = computeLevel();
   bool active = lvl != AL_NONE && !before(snoozeUntil[lvl]);
 
+  if (active && lvl != alarmLevel) {            // the same alarm coming back after a snooze isn't counted again
+    alarmCount++;
+    lastAlarm = lvl;
+    lastAlarmTime = timeValid() ? nowEpoch() : 0;
+  }
   if (lvl != alarmLevel || active != alarmActive) {
     if (active && (!alarmActive || lvl != alarmLevel)) {
       screen = 0;                               // jump to the main view
@@ -1466,12 +1557,36 @@ bool touchPressed() { return touch.touched(); }
 bool     touchDown = false;
 uint32_t touchStart = 0, touchUpAt = 0;
 bool     longFired = false;
+bool     tapSeen = false;                     // where the current press landed is known
+int      tapRawX = 0, tapRawY = 0;
+
+// in the on-screen setup section
+bool rawTouch(int& rx, int& ry);
+void mapTouch(int rx, int ry, int& x, int& y);
+bool touchCalibrated();
+bool calibrateTouch();
+
+void toggleSound() {
+  cfg.sound = !cfg.sound;
+  saveSettings();
+  if (cfg.sound) playPattern(PAT_SOUND_ON); else stopSound();
+  showSoundNotice();
+}
+
+// The speaker button, with a wide margin so it's easy to hit.
+bool tapOnSpeaker() {
+  if (!tapSeen || !touchCalibrated()) return false;
+  int x, y;
+  mapTouch(tapRawX, tapRawY, x, y);
+  return x >= SPK_X - 22 && x < SPK_X + SPK_W + 22 && y < SPK_Y + SPK_H + 25;
+}
 
 void handleTouch() {
   bool pressed = touchPressed();
   if (pressed && !touchDown && elapsed(touchUpAt, 120)) {
-    touchDown = true; touchStart = millis(); longFired = false;
+    touchDown = true; touchStart = millis(); longFired = false; tapSeen = false;
   } else if (pressed && touchDown) {
+    if (!tapSeen && elapsed(touchStart, 15)) tapSeen = rawTouch(tapRawX, tapRawY);   // once the press has settled
     if (!longFired && elapsed(touchStart, LONG_PRESS_MS)) {
       longFired = true;
       playPattern(PAT_CLICK);
@@ -1486,6 +1601,12 @@ void handleTouch() {
     wakeUntilMs = millis() + WAKE_SECONDS * 1000UL;
     if (alarmActive) { snoozeAlarm(); updateBacklight(); return; }
     if (wasDim) { updateBacklight(); return; } // first tap at night only wakes the screen
+    if (!touchCalibrated()) {                  // the speaker button needs to know where taps land
+      static bool asked = false;
+      if (!asked) { asked = true; calibrateTouch(); needRedraw = true; return; }
+    }
+    if (tapOnSpeaker()) { toggleSound(); return; }
+    if (noticeUntil) { noticeUntil = 0; needRedraw = true; return; }   // just closes the message
     playPattern(PAT_CLICK);
     screen = (screen + 1) % NUM_SCREENS;
     needRedraw = true;
@@ -1632,6 +1753,250 @@ void parseWgConfig(const String& txt) {
 }
 
 // ---------------------------------------------------------------------------
+//  MQTT status messages
+//  <topic>/status  "online", or "offline" (sent by the broker if we vanish)
+//  <topic>/state   everything else, as JSON
+//  loop() only builds the message; mqttTask does all the network work.
+// ---------------------------------------------------------------------------
+volatile MqttState mqttState = MQ_OFF;
+volatile uint32_t  mqttConnects = 0;      // goes up on each new connection
+bool               mqttViaVpn = false;    // fixed at start-up
+QueueHandle_t      mqttQueue = nullptr;   // one waiting message (char*, freed by the task)
+
+// Blank = a name of its own for each monitor, so several can share a broker.
+String mqttBase() {
+  if (cfg.mqTopic.length()) return cfg.mqTopic;
+  uint64_t mac = ESP.getEfuseMac();         // first byte of the address is the lowest
+  char b[40];
+  snprintf(b, sizeof(b), "nightscout-monitor/%02x%02x%02x",
+           (unsigned)(mac >> 24) & 0xFF, (unsigned)(mac >> 32) & 0xFF, (unsigned)(mac >> 40) & 0xFF);
+  return b;
+}
+
+String mqttStatusText() {
+  switch (mqttState) {
+    case MQ_OFF:        return "off";
+    case MQ_NOT_SET_UP: return "no broker address set";
+    case MQ_NO_WIFI:    return "waiting for Wi-Fi";
+    case MQ_VPN_OFF:    return "waiting - WireGuard is turned off";
+    case MQ_NO_VPN:     return "waiting for the VPN to connect";
+    case MQ_CONNECTING: return "connecting";
+    case MQ_CONNECTED:  return mqttViaVpn ? "connected through the VPN" : "connected";
+    case MQ_NO_HOST:    return "can't find " + cfg.mqHost;
+    case MQ_NO_ANSWER:  return "no answer from " + cfg.mqHost + ":" + String(cfg.mqPort);
+    case MQ_BAD_LOGIN:  return "broker refused the user name or password";
+    case MQ_REFUSED:    return "broker refused the connection";
+    case MQ_NO_MEMORY:  return "not enough memory to start";
+    case MQ_LOST:       return "connection lost - trying again";
+  }
+  return "";
+}
+
+bool mqttConnected() { return mqttState == MQ_CONNECTED; }
+
+// The tunnel's network interface name, e.g. "wg0"
+String wgIfName() {
+  for (struct netif* n = netif_list; n; n = n->next)
+    if (n->name[0] == 'w' && n->name[1] == 'g') return "wg" + String(n->num);
+  return "";
+}
+
+// Reason not to connect right now, or MQ_CONNECTING when it's fine to
+MqttState mqttGate() {
+  if (WiFi.status() != WL_CONNECTED) return MQ_NO_WIFI;
+  if (mqttViaVpn && !cfg.wgOn) return MQ_VPN_OFF;
+  if (mqttViaVpn && !wgConnected()) return MQ_NO_VPN;
+  return MQ_CONNECTING;
+}
+
+// opt never changes once this is running (saving MQTT or VPN settings restarts the monitor)
+void mqttTask(void* arg) {
+  MqttOptions opt = *(MqttOptions*)arg;
+  delete (MqttOptions*)arg;
+  const std::string stateTopic = std::string(mqttBase().c_str()) + "/state";
+  MqttLink link;
+  uint32_t lastTry = 0, retryMs = 0;
+  for (;;) {
+    char* msg = nullptr;
+    xQueueReceive(mqttQueue, &msg, pdMS_TO_TICKS(200));
+
+    MqttState gate = mqttGate();
+    if (gate != MQ_CONNECTING) {
+      link.close();
+      mqttState = gate;
+      retryMs = 0;
+    } else if (link.up()) {
+      if (!link.loop(millis())) mqttState = MQ_LOST;
+    } else if (elapsed(lastTry, retryMs)) {
+      if (mqttViaVpn) opt.iface = wgIfName().c_str();
+      if (retryMs == 0) mqttState = MQ_CONNECTING;    // later tries keep showing the last problem
+      MqttState r = link.connect(opt, millis());
+      if (r == MQ_CONNECTED && !link.publish(opt.willTopic, "online", true)) r = MQ_LOST;
+      lastTry = millis();
+      retryMs = r == MQ_CONNECTED ? 5000 : min((uint32_t)60000, retryMs + 10000);
+      mqttState = r;
+      if (r == MQ_CONNECTED) mqttConnects = mqttConnects + 1;
+      Serial.printf("MQTT: %s\n", r == MQ_CONNECTED ? "connected" : "not connected");
+    }
+
+    if (msg) {
+      if (link.up() && !link.publish(stateTopic, msg, true)) mqttState = MQ_LOST;
+      free(msg);
+    }
+  }
+}
+
+void mqttStart() {
+  if (!cfg.mqOn) return;
+  if (cfg.mqHost.isEmpty()) { mqttState = MQ_NOT_SET_UP; return; }
+  mqttViaVpn = cfg.mqVpn;
+  MqttOptions* o = new MqttOptions();
+  String base = mqttBase();
+  uint64_t mac = ESP.getEfuseMac();
+  char id[32];
+  snprintf(id, sizeof(id), "nsmon-%04x%08x", (unsigned)(mac >> 32) & 0xFFFF, (unsigned)mac);
+  o->host = cfg.mqHost.c_str(); o->port = cfg.mqPort;
+  o->user = cfg.mqUser.c_str(); o->pass = cfg.mqPass.c_str();
+  o->clientId = id;
+  o->willTopic = std::string(base.c_str()) + "/status";
+  o->willMessage = "offline";
+  mqttState = MQ_CONNECTING;
+  mqttQueue = xQueueCreate(1, sizeof(char*));
+  if (!mqttQueue || xTaskCreatePinnedToCore(mqttTask, "mqtt", 6144, o, 1, nullptr, 0) != pdPASS) {
+    Serial.println("MQTT: not enough memory to start");
+    delete o;
+    mqttState = MQ_NO_MEMORY;
+    if (mqttQueue) { vQueueDelete(mqttQueue); mqttQueue = nullptr; }
+  }
+}
+
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_SW:       return "restart";          // settings saved or firmware updated
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    default:               return "other";
+  }
+}
+
+// Temperature inside the main chip in °C, NAN if it can't be read. This is not
+// room temperature: the chip runs warmer.
+float chipTemperature() {
+  float t = temperatureRead();
+#if !BOARD_WAVESHARE_S3
+  // An ESP32 whose sensor doesn't work always says 53.33 (raw value 128), so
+  // don't believe that until it has given some other reading.
+  static bool works = false;
+  if (fabsf(t - 53.33f) > 0.1f) works = true;
+  if (!works) return NAN;
+#endif
+  return t > -40 && t < 125 ? t : NAN;
+}
+
+String mqttStateJson() {
+  static const char* TRENDS[] = { "", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown" };
+  static const char* VIEWS[NUM_SCREENS] = { "now", "24h", "info" };
+  JsonDocument j;
+  j["version"] = FW_VERSION;
+  j["board"] = BOARD_WAVESHARE_S3 ? "ESP32-S3-Touch-LCD-2.8" : "ESP32-32E";
+  j["uptime_s"] = (uint32_t)(esp_timer_get_time() / 1000000);
+  if (timeValid()) j["started_at"] = nowEpoch() - (uint32_t)(esp_timer_get_time() / 1000000);
+  j["last_restart"] = resetReasonText();
+  j["muted"] = !cfg.sound;
+  if (soundFault) j["sound_fault"] = true;
+
+  j["alarm"] = alarmLevel == AL_NONE ? "none" : ALARM_NAMES[alarmLevel];
+  bool snoozed = alarmLevel != AL_NONE && !alarmActive;
+  j["alarm_snoozed"] = snoozed;
+  j["snooze_left_s"] = snoozed && before(snoozeUntil[alarmLevel]) ? (snoozeUntil[alarmLevel] - millis()) / 1000 : 0;
+  j["alarm_count"] = alarmCount;
+  if (lastAlarm != AL_NONE) {
+    j["last_alarm"] = ALARM_NAMES[lastAlarm];
+    if (lastAlarmTime) j["last_alarm_time"] = lastAlarmTime;
+  }
+
+  int age = ageMinutes();
+  if (age >= 0) j["reading_age_min"] = age; else j["reading_age_min"] = nullptr;
+  j["reading_stale"] = age >= STALE_MINUTES;
+  const Reading* r = latest();
+  if (cfg.mqBg) {
+    j["unit"] = unitName();
+    if (r) {
+      int d;
+      j["glucose"] = serialized(fmtBg(r->sgv));
+      j["glucose_mgdl"] = r->sgv;
+      j["trend"] = TRENDS[r->dir];
+      if (deltaValue(d)) j["delta"] = serialized(cfg.mmol ? String(d / MMOL, 1) : String(d));
+      else j["delta"] = nullptr;
+      j["reading_time"] = r->t;
+    } else {
+      j["glucose"] = nullptr;
+    }
+    if (!isnan(iob)) j["iob"] = serialized(String(iob, 2));
+    if (!isnan(cob)) j["cob"] = (int)lroundf(cob);
+    DayStats d = dayStats();                  // the same numbers as the 24-hour screen
+    j["readings_24h"] = d.n;
+    if (d.n) {
+      j["average_24h"] = serialized(fmtBg(d.sum / d.n));
+      j["in_range_pct"] = d.inRange * 100 / d.n;
+      j["low_pct"] = d.low * 100 / d.n;
+      j["high_pct"] = d.high * 100 / d.n;
+    }
+  }
+
+  j["nightscout_ok"] = everPolled && lastHttpCode == 200;
+  j["nightscout_code"] = lastHttpCode;
+  if (everPolled && lastHttpCode != 200) j["nightscout_error"] = lastError;
+  if (lastOkMs) j["last_fetch_s"] = (millis() - lastOkMs) / 1000; else j["last_fetch_s"] = nullptr;
+  j["nightscout_failures"] = nsFailCount;
+  j["wifi_ssid"] = WiFi.SSID();
+  j["wifi_rssi"] = WiFi.RSSI();
+  j["wifi_channel"] = WiFi.channel();
+  j["wifi_drops"] = wifiDropCount;
+  j["mqtt_reconnects"] = mqttConnects ? mqttConnects - 1 : 0;
+  j["ip"] = WiFi.localIP().toString();
+  j["vpn"] = !cfg.wgOn ? "off" : wgConnected() ? "connected" : "not connected";
+  j["brightness"] = currentBrightness;
+  j["night_dimmed"] = isDimmed;
+  j["view"] = VIEWS[screen];
+  float temp = chipTemperature();
+  if (isnan(temp)) j["chip_temp_c"] = nullptr;
+  else j["chip_temp_c"] = serialized(String(temp, 1));
+  j["free_heap"] = ESP.getFreeHeap();
+  j["min_free_heap"] = ESP.getMinFreeHeap();
+  j["largest_free_block"] = ESP.getMaxAllocHeap();
+#if BOARD_WAVESHARE_S3
+  j["battery_v"] = serialized(String(analogReadMilliVolts(BATTERY_PIN) * BATTERY_SCALE / 1000.0f, 2));
+#endif
+  String out; serializeJson(j, out);
+  return out;
+}
+
+// Sends the state every MQTT_INTERVAL_MS, and straight away when the sound,
+// an alarm or the reading changes, or after a new connection.
+void mqttLoop() {
+  static uint32_t lastSend = 0, seenConnects = 0, seenReading = 0;
+  static bool seenSound = false, seenActive = false;
+  static AlarmLvl seenLevel = AL_NONE;
+  if (!mqttQueue || mqttState != MQ_CONNECTED) return;
+  uint32_t newest = histCount ? hist[histCount - 1].t : 0;
+  bool changed = mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
+                 alarmActive != seenActive || newest != seenReading;
+  if (!changed && !elapsed(lastSend, MQTT_INTERVAL_MS)) return;
+  if (uxQueueSpacesAvailable(mqttQueue) == 0) return;     // still sending the last one
+  uint32_t conn = mqttConnects;
+  char* msg = strdup(mqttStateJson().c_str());
+  if (!msg) return;
+  if (xQueueSend(mqttQueue, &msg, 0) != pdTRUE) { free(msg); return; }
+  lastSend = millis();
+  seenConnects = conn; seenSound = cfg.sound; seenLevel = alarmLevel; seenActive = alarmActive; seenReading = newest;
+}
+
+// ---------------------------------------------------------------------------
 //  Web settings page (runs on your home network: http://nightscout.local
 //  or the IP address shown on the Info screen)
 // ---------------------------------------------------------------------------
@@ -1686,7 +2051,7 @@ button.sec{background:#444}button.dan{background:#a33}.note{color:#888;font-size
 </style></head><body><h1>Nightscout Monitor</h1>)HTML";
 
 void sendPage(const String& msg = "") {
-  String h; h.reserve(6000);
+  String h; h.reserve(9500);
   h += FPSTR(PAGE_HEAD);
   if (msg.length()) h += "<div class=ok>" + htmlEsc(msg) + "</div>";
   if (cfg.webPass.isEmpty())
@@ -1757,6 +2122,30 @@ void sendPage(const String& msg = "") {
   h += "<div><label>Port</label><input name=wgport type=number value=" + String(cfg.wgPort) + "></div></div>";
   if (cfg.wgOn && cfg.webPass.isEmpty()) h += "<div class=note style='color:#fa3'>Set a password below before using remote access.</div>";
   h += "<button>Save VPN settings (restarts)</button></form>";
+
+  // ---- MQTT ----
+  h += "<form method=post action=/mqtt><h2>MQTT status messages</h2>";
+  h += "<div class=note>Status: " + htmlEsc(mqttStatusText()) + "</div>";
+  h += "<div class=chk><input type=checkbox name=mqon";
+  h += cfg.mqOn ? " checked" : "";
+  h += ">Send status to an MQTT broker</div>";
+  h += "<div class=row><div style='flex:3'><label>Broker address</label><input name=mqhost placeholder='192.168.88.10' value=\"" + htmlEsc(cfg.mqHost) + "\"></div>";
+  h += "<div><label>Port</label><input name=mqport type=number min=1 max=65535 value=" + String(cfg.mqPort) + "></div></div>";
+  h += "<div class=row><div><label>User name</label><input name=mquser autocomplete=off value=\"" + htmlEsc(cfg.mqUser) + "\"></div>";
+  h += "<div><label>Password</label><input name=mqpass type=password autocomplete=new-password placeholder='";
+  h += cfg.mqPass.length() ? "saved - leave blank to keep" : "none";
+  h += "'></div></div>";
+  h += "<label>Topic (blank = automatic)</label><input name=mqtopic value=\"" + htmlEsc(cfg.mqTopic) + "\">";
+  h += "<div class=note>Sends to <b>" + htmlEsc(mqttBase()) + "/state</b> and <b>/status</b>.</div>";
+  h += "<div class=chk><input type=checkbox name=mqbg";
+  h += cfg.mqBg ? " checked" : "";
+  h += ">Include glucose readings</div>";
+  h += "<div class=chk><input type=checkbox name=mqvpn";
+  h += cfg.mqVpn ? " checked" : "";
+  h += ">Send only through the WireGuard VPN</div>";
+  h += "<div class=note>MQTT isn't encrypted by itself. Use a broker on your home network, or send it through the VPN. "
+       "Alarm state is always included.</div>";
+  h += "<button>Save MQTT settings (restarts)</button></form>";
 
   // ---- Security ----
   h += "<form method=post action=/security><h2>Settings page password</h2>";
@@ -1836,10 +2225,50 @@ void handleStatus() {
   j["age_min"] = age;
   j["alarm"] = alarmActive ? ALARM_NAMES[alarmLevel] : "";
   j["vpn"] = wgStatusText();
+  j["mqtt"] = mqttStatusText();
   j["sound"] = cfg.sound;
   j["version"] = FW_VERSION;
   String out; serializeJson(j, out);
   server.send(200, "application/json", out);
+}
+
+void sendRestarting() {
+  restartAt = millis() + 2000;
+  server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>"
+              "Saved. Restarting - this page will reload in 20 seconds."
+              "<script>setTimeout(()=>location='/',20000)</script></body>");
+}
+
+void handleMqtt() {
+  if (!authed()) return;
+  String host = server.arg("mqhost"); host.trim();
+  String topic = server.arg("mqtopic"); topic.trim();
+  String user = server.arg("mquser"); user.trim();
+  String pass = server.arg("mqpass");
+  long port = server.arg("mqport").toInt();
+  bool on = server.hasArg("mqon");
+
+  if (host.startsWith("mqtts://") || host.startsWith("ws")) { sendPage("Nothing saved: only plain MQTT (mqtt://, usually port 1883) is supported."); return; }
+  if (host.startsWith("mqtt://")) host = host.substring(7);
+  while (host.endsWith("/")) host.remove(host.length() - 1);
+  int colon = host.lastIndexOf(':');
+  if (colon > 0) { port = host.substring(colon + 1).toInt(); host = host.substring(0, colon); }
+  if (on && host.isEmpty()) { sendPage("Nothing saved: enter the broker's address."); return; }
+  if (port < 1 || port > 65535) { sendPage("Nothing saved: the broker's port must be 1 to 65535."); return; }
+  while (topic.startsWith("/")) topic.remove(0, 1);
+  while (topic.endsWith("/")) topic.remove(topic.length() - 1);
+  if (topic.indexOf('#') >= 0 || topic.indexOf('+') >= 0 || topic.length() > 100) {
+    sendPage("Nothing saved: the topic can't contain # or +, and can be up to 100 characters."); return;
+  }
+
+  cfg.mqOn = on; cfg.mqHost = host; cfg.mqPort = port; cfg.mqTopic = topic;
+  if (user.isEmpty()) cfg.mqPass = "";
+  else if (pass.length()) cfg.mqPass = pass;
+  cfg.mqUser = user;
+  cfg.mqVpn = server.hasArg("mqvpn");
+  cfg.mqBg = server.hasArg("mqbg");
+  saveSettings();
+  sendRestarting();
 }
 
 void handleVpn() {
@@ -1856,10 +2285,7 @@ void handleVpn() {
   if (conf.length()) parseWgConfig(conf);
   cfg.wgOn = server.hasArg("wgon");
   saveSettings();
-  restartAt = millis() + 2000;
-  server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>"
-              "Saved. Restarting - this page will reload in 20 seconds."
-              "<script>setTimeout(()=>location='/',20000)</script></body>");
+  sendRestarting();
 }
 
 void handleSecurity() {
@@ -1945,6 +2371,7 @@ void startWebUi() {
     routesAdded = true;
     server.on("/", HTTP_GET, []() { if (authed()) sendPage(); });
     server.on("/vpn", HTTP_POST, handleVpn);
+    server.on("/mqtt", HTTP_POST, handleMqtt);
     server.on("/sound", HTTP_POST, []() {
       if (!authed()) return;
       cfg.sound = !cfg.sound;
@@ -1986,10 +2413,9 @@ void startWebUi() {
 // ---------------------------------------------------------------------------
 //  On-screen setup: touch calibration, Wi-Fi list and keyboard
 // ---------------------------------------------------------------------------
-#define C_BTN   0x2967   // dark slate button
-#define C_BTN2  0x4A69   // lighter button (special keys)
-
 struct TouchCal { bool valid; bool swap; int16_t x1, x2, y1, y3; bool flip; } tcal = { false, false, 0, 0, 0, 0, false };
+
+bool touchCalibrated() { return tcal.valid; }
 
 void loadTouchCal() {
   prefs.begin("touch", true);
@@ -2405,6 +2831,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) delay(100);
   startWebUi();
+  mqttStart();
 
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
   drawBootMessage("Getting time + readings...");
@@ -2428,6 +2855,13 @@ void loop() {
   static bool lastVpn = false;
   bool vpnNow = wgConnected();
   if (vpnNow != lastVpn) { lastVpn = vpnNow; if (!needRedraw) drawHeader(); }
+  static bool lastMqtt = false;
+  bool mqttNow = mqttConnected();
+  if (mqttNow != lastMqtt) { lastMqtt = mqttNow; if (!needRedraw && !restartAt) drawHeader(); }
+  static bool lastWifi = false;
+  bool wifiNow = WiFi.status() == WL_CONNECTED;
+  if (lastWifi && !wifiNow) wifiDropCount++;
+  lastWifi = wifiNow;
   if (restartAt && !before(restartAt)) ESP.restart();
 
   if (!job.running && WiFi.status() == WL_CONNECTED && cfg.url.length() &&
@@ -2440,6 +2874,7 @@ void loop() {
     if (WiFi.status() != WL_CONNECTED || cfg.url.isEmpty()) job.running = false;
     else if (fetchStep()) {
       everPolled = true;
+      if (lastHttpCode != 200) nsFailCount++;
       lastPollMs = millis();
       if (lastPollMs == 0) lastPollMs = 1;
     }
@@ -2448,8 +2883,11 @@ void loop() {
   updateAlarm();
   updateBacklight();
   updateLed();
+  mqttLoop();
 
+  if (noticeUntil && (alarmActive || !before(noticeUntil))) { noticeUntil = 0; needRedraw = true; }
   if (restartAt) { /* keep the "Restarting" message up */ }
+  else if (noticeUntil) { /* sound on/off message showing */ }
   else if (needRedraw) drawScreen();
   else if (dataChanged) drawScreenPartial();
   else if (elapsed(lastDrawMs, 20000)) {          // keep clock + "min ago" ticking

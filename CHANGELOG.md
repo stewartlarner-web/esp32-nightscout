@@ -3,6 +3,39 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.9 - 2026-12-27
+- New speaker button next to the clock on every screen: one tap turns the
+  alarm sound off, another turns it back on. It's red with a cross while the
+  sound is off, and a message confirms each change.
+- While an alarm is going, a tap anywhere still just snoozes it, and at night
+  the first tap still only wakes the screen.
+- If the touch screen was never calibrated, the first tap asks for it (three
+  crosses, once), so the button knows where you tapped.
+- Compiled for both boards; untested on hardware.
+
+## 1.0.8 - 2026-12-27
+- MQTT messages now include `chip_temp_c`, the temperature inside the main
+  chip. It isn't room temperature; see `MQTT.md`.
+- Also new in the messages: 24-hour average and time in range, start time,
+  alarm count and last alarm, Wi-Fi drops and channel, Nightscout failures and
+  reason, time since the last good fetch, largest free memory block, and
+  battery voltage on the Waveshare board.
+- An **MQ** icon at the top of the screen shows the MQTT connection: green when
+  connected, grey outline when not. IOB and COB lose their labels when the
+  icons leave too little room.
+- Compiled for both boards; untested on hardware.
+
+## 1.0.7 - 2026-12-27
+- New: MQTT status messages, set up on the settings page. Sends the sound
+  mute state, uptime, alarm, latest reading, Wi-Fi, VPN, memory and firmware
+  version every minute, and straight away when the sound, an alarm or the
+  reading changes. See `MQTT.md`. Off until you turn it on.
+- MQTT runs separately from the alarms, so a slow or missing broker can't
+  delay them, and it only sends: nothing on the broker can change the monitor.
+- MQTT can be sent only through the WireGuard VPN, never over plain Wi-Fi.
+- `MIKROTIK-WIREGUARD.md` now covers sending MQTT through the MikroTik.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.6 - 2026-12-26
 - Fixes the Waveshare ESP32-S3 board restarting over and over as soon as
   the first readings arrived. The graph and reading are drawn off-screen

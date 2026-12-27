@@ -51,11 +51,19 @@ Sketch → Export Compiled Binary. In the sketch folder a `build` folder appears
 ## Remote access
 See **MIKROTIK-WIREGUARD.md**.
 
+## MQTT status messages
+The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**.
+
 ## 5. First-time setup
 Either **tap the screen** to choose your Wi-Fi on the monitor itself (you'll be asked to tap three crosses once, to calibrate the touch screen), or join the **Nightscout-Monitor** Wi-Fi on your phone and fill in the page that opens (or go to 192.168.4.1).
 After choosing Wi-Fi on the screen, open the address it shows (http://...) in a browser to enter your Nightscout details.
 
 **Hold the screen for 3 seconds** any time for the setup menu: choose Wi-Fi on the screen, Wi-Fi setup with your phone, or recalibrate touch.
+
+## Turning the alarm sound off and on
+Tap the **speaker button** next to the clock. It turns red with a cross while the sound is off; tap it again to turn the sound back on. It stays off until you do, even after a power cut, and alarms still show on the screen.
+If an alarm is sounding, tap anywhere to snooze it. That quietens only that alarm for a while and leaves the sound on for the next one. At night, the first tap only wakes the screen.
+If the button doesn't respond where you tap, hold the screen for 3 seconds and choose **Calibrate**.
 
 ## Changing settings later
 Once it's on your Wi-Fi, open **http://nightscout.local** (or the address shown on the Info screen - tap the screen twice) in any browser on the same network.
