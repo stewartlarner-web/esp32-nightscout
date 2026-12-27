@@ -28,7 +28,9 @@ It's a hobby display. Don't rely on it for alarms.
 
 If something is missing, the page says what.
 
-Monitors appear by themselves. Press **Details** to give one a name. If a
+Monitors appear by themselves. Press **Rename** to give
+each one a name such as Bedroom, so you know which is which. The name is only
+used on this page. If a
 monitor's settings page has a password, you're asked for it once.
 
 When you install a newer version of the dashboard, keep your `config.php` and

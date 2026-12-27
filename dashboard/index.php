@@ -158,6 +158,7 @@ async function api(path, body, raw) {
 // ---- wording ----
 const ARROWS = { DoubleUp: ["⇈", "rising fast"], SingleUp: ["↑", "rising"], FortyFiveUp: ["↗", "rising slowly"], Flat: ["→", "steady"],
   FortyFiveDown: ["↘", "falling slowly"], SingleDown: ["↓", "falling"], DoubleDown: ["⇊", "falling fast"] };
+const BOARDS = { "ESP32-S3-Touch-LCD-2.8": "Waveshare ESP32-S3" };       // the other one already says "ESP32-32E"
 const LINKS = { online: "Online", offline: "Offline", quiet: "No updates" };
 function span(s) {
   const m = Math.floor(s / 60);
@@ -171,7 +172,7 @@ function body(m) {
   const s = m.state, old = m.stale || !fresh;
   const has = num(s.glucose);
   const [arrow, word] = ARROWS[s.trend] || ["", ""];
-  const facts = [["Alarm sound", s.muted ? "Off" : "On"], ["Firmware", s.version]];
+  const facts = [["Alarm sound", s.muted ? "Off" : "On"], ["Board", BOARDS[s.board] || s.board], ["Firmware", s.version]];
   if (num(s.uptime_s) && m.link === "online") facts.push(["Running for", span(s.uptime_s)]);
   if (num(s.wifi_rssi)) facts.push(["Wi-Fi", `${s.wifi_ssid}, ${signal(s.wifi_rssi)} (${s.wifi_rssi} dBm)`]);
   if (s.vpn && s.vpn !== "off") facts.push(["VPN", s.vpn]);
@@ -204,8 +205,9 @@ function draw() {
     if (!c) {
       const open = el("a", { className: "button", target: "_blank", rel: "noopener noreferrer" }, "Its own page");
       c = { box: el("article", { className: "card" }, el("div"), el("div", { className: "buttons" },
-        el("button", { onclick: () => settings(m.id) }, "Settings"), open,
-        el("button", { onclick: () => details(m.id) }, "Details"))), open };
+        el("button", { onclick: () => settings(m.id) }, "Settings"),
+        el("button", { onclick: () => rename(m.id) }, "Rename"),
+        el("button", { onclick: () => details(m.id) }, "Details"), open)), open };
       cards.set(m.id, c);
     }
     // the buttons stay put; only the text above them is replaced, and only when it changed
@@ -332,17 +334,29 @@ function settingsForm(m, got) {
   dlg.scrollTop = 0;
 }
 
+function rename(id) {
+  const m = find(id), out = el("div");
+  const name = el("input", { value: m.name, maxLength: 40, placeholder: "Bedroom" });
+  show("Rename " + m.name, el("form", { className: "form", onsubmit: async ev => {
+    ev.preventDefault();
+    try { await api("monitor", { id, name: name.value }); await refresh(); close(); } catch (e) { out.replaceChildren(note(e.message, true)); }
+  } },
+    el("label", {}, "Name (blank goes back to the automatic one)", name),
+    el("p", { className: "soft" }, `Not sure which one this is? Its address is ${m.state.ip || "not known"}. Each monitor shows its own on the Info screen (tap its screen twice).`),
+    out, el("div", { className: "buttons", style: "margin:0" }, el("button", { className: "main" }, "Save name"), el("button", { type: "button", onclick: close }, "Cancel"))));
+  name.select();
+}
+
 function details(id) {
   const m = find(id);
-  const name = el("input", { value: m.name, maxLength: 40 }), host = el("input", { value: m.own_address, placeholder: m.address || "192.168.88.20" });
+  const host = el("input", { value: m.own_address, placeholder: m.address || "192.168.88.20" });
   const pw = el("input", { type: "password", autocomplete: "new-password", placeholder: m.has_password ? "saved" : "none" });
   const out = el("div");
   const run = async (path, body, done) => { try { await api(path, body); await refresh(); done(); } catch (e) { out.replaceChildren(note(e.message, true)); } };
   show(m.name, el("form", { className: "form", onsubmit: ev => {
     ev.preventDefault();
-    run("monitor", { id, name: name.value, host: host.value, password: pw.value }, close);
+    run("monitor", { id, host: host.value, password: pw.value }, close);
   } },
-    el("label", {}, "Name on this page", name),
     el("label", {}, "Address (blank uses the one it reports)", host),
     el("label", {}, "Its settings page password", pw), out,
     el("div", { className: "buttons", style: "margin:0" }, el("button", { className: "main" }, "Save"),
@@ -366,7 +380,7 @@ function drawFirmware() {
   const sig = JSON.stringify([file, steps, busy, match.map(m => [m.id, m.name, m.link, m.state.version])]);
   if (sig === fwSig) return;
   fwSig = sig;
-  if (file) $("fwinfo").textContent = `Version ${file.version} for the ${file.board} board.` + (!match.length ? " None of your monitors use that board."
+  if (file) $("fwinfo").textContent = `Version ${file.version} for the ${BOARDS[file.board] || file.board} board.` + (!match.length ? " None of your monitors use that board."
     : busy ? " Keep this page open until it finishes." : steps.length ? " To update more monitors, choose the file again." : "");
   const picked = new Set(chosen());
   $("fwlist").replaceChildren(...(steps.length
