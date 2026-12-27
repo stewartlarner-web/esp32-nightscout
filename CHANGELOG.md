@@ -11,8 +11,7 @@ shown at start-up, on the Info screen (tap twice) and on the settings page.
 - MQTT runs separately from the alarms, so a slow or missing broker can't
   delay them, and it only sends: nothing on the broker can change the monitor.
 - MQTT can be sent only through the WireGuard VPN, never over plain Wi-Fi.
-- New guide, `CLOUDFLARE-WARP.md`: reaching the settings page and the MQTT
-  broker from anywhere with Cloudflare WARP.
+- `MIKROTIK-WIREGUARD.md` now covers sending MQTT through the MikroTik.
 - Compiled for both boards; untested on hardware.
 
 ## 1.0.6 - 2026-12-26

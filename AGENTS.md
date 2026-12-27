@@ -22,7 +22,6 @@ rely on it to wake them for a low. Treat every change with that in mind.
 | `TFT_eSPI_User_Setup/User_Setup.h` | Screen setup the user copies into the TFT_eSPI library |
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
-| `CLOUDFLARE-WARP.md` | Remote access with Cloudflare WARP, through a tunnel at home |
 | `MQTT.md` | MQTT set-up, topics and fields |
 
 ## Hardware (don't change without a reason)

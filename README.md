@@ -49,8 +49,7 @@ ESP32 board version: if you get compile errors from the WireGuard library or the
 Sketch → Export Compiled Binary. In the sketch folder a `build` folder appears with a file ending `.ino.bin`. Upload that on the settings page under *Firmware update*. (The first upload after changing the partition scheme has to be by USB.)
 
 ## Remote access
-- **CLOUDFLARE-WARP.md**: open the settings page and your MQTT broker from anywhere with the Cloudflare WARP app.
-- **MIKROTIK-WIREGUARD.md**: connect a monitor to your MikroTik over WireGuard.
+See **MIKROTIK-WIREGUARD.md**.
 
 ## MQTT status messages
 The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**.

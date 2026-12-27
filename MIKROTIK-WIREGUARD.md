@@ -90,7 +90,30 @@ On the MikroTik:
 `last-handshake` should be a few seconds/minutes ago. Then from a PC on your
 network (or connected to your VPN): `ping 10.99.0.2` and open **http://10.99.0.2**.
 
+## 7. Send MQTT through the VPN (optional)
+Use this when the monitor isn't on the same network as your MQTT broker. If
+they're on the same network, you don't need it.
+1. Get the WireGuard connection working first (step 6).
+2. On the settings page, under **MQTT status messages**, enter the broker's
+   address on your home network (for example `192.168.88.10`) and tick *Send
+   only through the WireGuard VPN*. Save.
+3. The Status line there should say *connected through the VPN*.
+
+The broker's machine must use the MikroTik as its gateway, so its replies find
+their way back. MikroTik's default firewall allows this traffic. If you've
+locked down forwarding between internal interfaces, allow it (change the
+address to your broker's):
+```
+/ip firewall filter add chain=forward action=accept in-interface=wg-monitor \
+    dst-address=192.168.88.10 protocol=tcp dst-port=1883 \
+    comment="Nightscout monitor - MQTT" \
+    place-before=[find comment="defconf: drop all from WAN not DSTNATed"]
+```
+
 ## Troubleshooting
+- **MQTT says "waiting for the VPN to connect":** the tunnel is down; see *No handshake* below.
+- **MQTT says "no answer from ...":** check the broker's address and port, that the broker accepts
+  connections from other machines, and the firewall rule in step 7.
 - **No handshake:** check the DNS name / port, that UDP 13231 is allowed in the input chain,
   and that your MikroTik has a real public IP (not behind your ISP's CGNAT – if the WAN
   address starts 100.64–100.127 it is CGNAT and inbound VPN won't work).
