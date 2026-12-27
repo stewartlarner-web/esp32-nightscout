@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.6"
+#define FW_VERSION       "1.0.7"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -110,3 +110,8 @@
 #define ENABLE_WIREGUARD     1
 #define WG_KEEPALIVE_SECONDS 25        // keeps the tunnel open through NAT
 #define WG_TUNNEL_MASK       "255.255.255.0"
+
+// ---- MQTT status messages ----------------------------------------------------
+// Switched on and set up on the settings page. Changes to the sound, alarm or
+// reading are sent straight away; everything else goes this often.
+#define MQTT_INTERVAL_MS     60000UL

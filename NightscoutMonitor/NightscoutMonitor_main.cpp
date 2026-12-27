@@ -18,6 +18,7 @@
 #include <TFT_eSPI.h>
 #include <SPI.h>
 #include "config.h"
+#include "mqtt.h"
 #if BOARD_WAVESHARE_S3
   #include <Wire.h>
   #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -98,6 +99,11 @@ struct Settings {
   bool   wgOn;                               // WireGuard VPN
   String wgPriv, wgAddr, wgGw, wgPeerPub, wgHost;
   int    wgPort;
+  bool   mqOn;                               // MQTT status messages
+  String mqHost, mqUser, mqPass, mqTopic;    // topic blank = automatic
+  int    mqPort;
+  bool   mqVpn;                              // send only through the WireGuard tunnel
+  bool   mqBg;                               // include glucose readings
 } cfg;
 
 WebServer server(80);
@@ -115,6 +121,8 @@ void setupMenu();
 extern bool firstRunHint;
 bool wgConnected();
 String wgStatusText();
+String mqttStatusText();
+String mqttBase();
 
 // ---- Readings ---------------------------------------------------------------
 enum Dir : uint8_t { D_NONE, D_DOUBLEUP, D_UP, D_45UP, D_FLAT, D_45DOWN, D_DOWN, D_DOUBLEDOWN };
@@ -433,6 +441,14 @@ void loadSettings() {
   cfg.wgPeerPub  = prefs.getString("wgpub", "");
   cfg.wgHost     = prefs.getString("wghost", "");
   cfg.wgPort     = prefs.getInt("wgport", 13231);
+  cfg.mqOn       = prefs.getBool("mqon", false);
+  cfg.mqHost     = prefs.getString("mqhost", "");
+  cfg.mqPort     = prefs.getInt("mqport", 1883);
+  cfg.mqUser     = prefs.getString("mquser", "");
+  cfg.mqPass     = prefs.getString("mqpass", "");
+  cfg.mqTopic    = prefs.getString("mqtopic", "");
+  cfg.mqVpn      = prefs.getBool("mqvpn", false);
+  cfg.mqBg       = prefs.getBool("mqbg", true);
   prefs.end();
 }
 
@@ -460,6 +476,14 @@ void saveSettings() {
   prefs.putString("wgpub", cfg.wgPeerPub);
   prefs.putString("wghost", cfg.wgHost);
   prefs.putInt("wgport", cfg.wgPort);
+  prefs.putBool("mqon", cfg.mqOn);
+  prefs.putString("mqhost", cfg.mqHost);
+  prefs.putInt("mqport", cfg.mqPort);
+  prefs.putString("mquser", cfg.mqUser);
+  prefs.putString("mqpass", cfg.mqPass);
+  prefs.putString("mqtopic", cfg.mqTopic);
+  prefs.putBool("mqvpn", cfg.mqVpn);
+  prefs.putBool("mqbg", cfg.mqBg);
   prefs.end();
 }
 
@@ -1632,6 +1656,207 @@ void parseWgConfig(const String& txt) {
 }
 
 // ---------------------------------------------------------------------------
+//  MQTT status messages
+//  <topic>/status  "online", or "offline" (sent by the broker if we vanish)
+//  <topic>/state   everything else, as JSON
+//  loop() only builds the message; mqttTask does all the network work.
+// ---------------------------------------------------------------------------
+volatile MqttState mqttState = MQ_OFF;
+volatile uint32_t  mqttConnects = 0;      // goes up on each new connection
+bool               mqttViaVpn = false;    // fixed at start-up
+QueueHandle_t      mqttQueue = nullptr;   // one waiting message (char*, freed by the task)
+
+// Blank = a name of its own for each monitor, so several can share a broker.
+String mqttBase() {
+  if (cfg.mqTopic.length()) return cfg.mqTopic;
+  uint64_t mac = ESP.getEfuseMac();         // first byte of the address is the lowest
+  char b[40];
+  snprintf(b, sizeof(b), "nightscout-monitor/%02x%02x%02x",
+           (unsigned)(mac >> 24) & 0xFF, (unsigned)(mac >> 32) & 0xFF, (unsigned)(mac >> 40) & 0xFF);
+  return b;
+}
+
+String mqttStatusText() {
+  switch (mqttState) {
+    case MQ_OFF:        return "off";
+    case MQ_NOT_SET_UP: return "no broker address set";
+    case MQ_NO_WIFI:    return "waiting for Wi-Fi";
+    case MQ_VPN_OFF:    return "waiting - WireGuard is turned off";
+    case MQ_NO_VPN:     return "waiting for the VPN to connect";
+    case MQ_CONNECTING: return "connecting";
+    case MQ_CONNECTED:  return mqttViaVpn ? "connected through the VPN" : "connected";
+    case MQ_NO_HOST:    return "can't find " + cfg.mqHost;
+    case MQ_NO_ANSWER:  return "no answer from " + cfg.mqHost + ":" + String(cfg.mqPort);
+    case MQ_BAD_LOGIN:  return "broker refused the user name or password";
+    case MQ_REFUSED:    return "broker refused the connection";
+    case MQ_NO_MEMORY:  return "not enough memory to start";
+    case MQ_LOST:       return "connection lost - trying again";
+  }
+  return "";
+}
+
+// The tunnel's network interface name, e.g. "wg0"
+String wgIfName() {
+  for (struct netif* n = netif_list; n; n = n->next)
+    if (n->name[0] == 'w' && n->name[1] == 'g') return "wg" + String(n->num);
+  return "";
+}
+
+// Reason not to connect right now, or MQ_CONNECTING when it's fine to
+MqttState mqttGate() {
+  if (WiFi.status() != WL_CONNECTED) return MQ_NO_WIFI;
+  if (mqttViaVpn && !cfg.wgOn) return MQ_VPN_OFF;
+  if (mqttViaVpn && !wgConnected()) return MQ_NO_VPN;
+  return MQ_CONNECTING;
+}
+
+// opt never changes once this is running (saving MQTT or VPN settings restarts the monitor)
+void mqttTask(void* arg) {
+  MqttOptions opt = *(MqttOptions*)arg;
+  delete (MqttOptions*)arg;
+  const std::string stateTopic = std::string(mqttBase().c_str()) + "/state";
+  MqttLink link;
+  uint32_t lastTry = 0, retryMs = 0;
+  for (;;) {
+    char* msg = nullptr;
+    xQueueReceive(mqttQueue, &msg, pdMS_TO_TICKS(200));
+
+    MqttState gate = mqttGate();
+    if (gate != MQ_CONNECTING) {
+      link.close();
+      mqttState = gate;
+      retryMs = 0;
+    } else if (link.up()) {
+      if (!link.loop(millis())) mqttState = MQ_LOST;
+    } else if (elapsed(lastTry, retryMs)) {
+      if (mqttViaVpn) opt.iface = wgIfName().c_str();
+      if (retryMs == 0) mqttState = MQ_CONNECTING;    // later tries keep showing the last problem
+      MqttState r = link.connect(opt, millis());
+      if (r == MQ_CONNECTED && !link.publish(opt.willTopic, "online", true)) r = MQ_LOST;
+      lastTry = millis();
+      retryMs = r == MQ_CONNECTED ? 5000 : min((uint32_t)60000, retryMs + 10000);
+      mqttState = r;
+      if (r == MQ_CONNECTED) mqttConnects = mqttConnects + 1;
+      Serial.printf("MQTT: %s\n", r == MQ_CONNECTED ? "connected" : "not connected");
+    }
+
+    if (msg) {
+      if (link.up() && !link.publish(stateTopic, msg, true)) mqttState = MQ_LOST;
+      free(msg);
+    }
+  }
+}
+
+void mqttStart() {
+  if (!cfg.mqOn) return;
+  if (cfg.mqHost.isEmpty()) { mqttState = MQ_NOT_SET_UP; return; }
+  mqttViaVpn = cfg.mqVpn;
+  MqttOptions* o = new MqttOptions();
+  String base = mqttBase();
+  uint64_t mac = ESP.getEfuseMac();
+  char id[32];
+  snprintf(id, sizeof(id), "nsmon-%04x%08x", (unsigned)(mac >> 32) & 0xFFFF, (unsigned)mac);
+  o->host = cfg.mqHost.c_str(); o->port = cfg.mqPort;
+  o->user = cfg.mqUser.c_str(); o->pass = cfg.mqPass.c_str();
+  o->clientId = id;
+  o->willTopic = std::string(base.c_str()) + "/status";
+  o->willMessage = "offline";
+  mqttState = MQ_CONNECTING;
+  mqttQueue = xQueueCreate(1, sizeof(char*));
+  if (!mqttQueue || xTaskCreatePinnedToCore(mqttTask, "mqtt", 6144, o, 1, nullptr, 0) != pdPASS) {
+    Serial.println("MQTT: not enough memory to start");
+    delete o;
+    mqttState = MQ_NO_MEMORY;
+    if (mqttQueue) { vQueueDelete(mqttQueue); mqttQueue = nullptr; }
+  }
+}
+
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_SW:       return "restart";          // settings saved or firmware updated
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    default:               return "other";
+  }
+}
+
+String mqttStateJson() {
+  static const char* TRENDS[] = { "", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown" };
+  static const char* VIEWS[NUM_SCREENS] = { "now", "24h", "info" };
+  JsonDocument j;
+  j["version"] = FW_VERSION;
+  j["board"] = BOARD_WAVESHARE_S3 ? "ESP32-S3-Touch-LCD-2.8" : "ESP32-32E";
+  j["uptime_s"] = (uint32_t)(esp_timer_get_time() / 1000000);
+  j["last_restart"] = resetReasonText();
+  j["muted"] = !cfg.sound;
+  if (soundFault) j["sound_fault"] = true;
+
+  j["alarm"] = alarmLevel == AL_NONE ? "none" : ALARM_NAMES[alarmLevel];
+  bool snoozed = alarmLevel != AL_NONE && !alarmActive;
+  j["alarm_snoozed"] = snoozed;
+  j["snooze_left_s"] = snoozed && before(snoozeUntil[alarmLevel]) ? (snoozeUntil[alarmLevel] - millis()) / 1000 : 0;
+
+  int age = ageMinutes();
+  if (age >= 0) j["reading_age_min"] = age; else j["reading_age_min"] = nullptr;
+  j["reading_stale"] = age >= STALE_MINUTES;
+  const Reading* r = latest();
+  if (cfg.mqBg) {
+    j["unit"] = unitName();
+    if (r) {
+      int d;
+      j["glucose"] = serialized(fmtBg(r->sgv));
+      j["glucose_mgdl"] = r->sgv;
+      j["trend"] = TRENDS[r->dir];
+      if (deltaValue(d)) j["delta"] = serialized(cfg.mmol ? String(d / MMOL, 1) : String(d));
+      else j["delta"] = nullptr;
+      j["reading_time"] = r->t;
+    } else {
+      j["glucose"] = nullptr;
+    }
+    if (!isnan(iob)) j["iob"] = serialized(String(iob, 2));
+    if (!isnan(cob)) j["cob"] = (int)lroundf(cob);
+  }
+
+  j["nightscout_ok"] = everPolled && lastHttpCode == 200;
+  j["nightscout_code"] = lastHttpCode;
+  j["wifi_ssid"] = WiFi.SSID();
+  j["wifi_rssi"] = WiFi.RSSI();
+  j["ip"] = WiFi.localIP().toString();
+  j["vpn"] = !cfg.wgOn ? "off" : wgConnected() ? "connected" : "not connected";
+  j["brightness"] = currentBrightness;
+  j["night_dimmed"] = isDimmed;
+  j["view"] = VIEWS[screen];
+  j["free_heap"] = ESP.getFreeHeap();
+  j["min_free_heap"] = ESP.getMinFreeHeap();
+  String out; serializeJson(j, out);
+  return out;
+}
+
+// Sends the state every MQTT_INTERVAL_MS, and straight away when the sound,
+// an alarm or the reading changes, or after a new connection.
+void mqttLoop() {
+  static uint32_t lastSend = 0, seenConnects = 0, seenReading = 0;
+  static bool seenSound = false, seenActive = false;
+  static AlarmLvl seenLevel = AL_NONE;
+  if (!mqttQueue || mqttState != MQ_CONNECTED) return;
+  uint32_t newest = histCount ? hist[histCount - 1].t : 0;
+  bool changed = mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
+                 alarmActive != seenActive || newest != seenReading;
+  if (!changed && !elapsed(lastSend, MQTT_INTERVAL_MS)) return;
+  if (uxQueueSpacesAvailable(mqttQueue) == 0) return;     // still sending the last one
+  uint32_t conn = mqttConnects;
+  char* msg = strdup(mqttStateJson().c_str());
+  if (!msg) return;
+  if (xQueueSend(mqttQueue, &msg, 0) != pdTRUE) { free(msg); return; }
+  lastSend = millis();
+  seenConnects = conn; seenSound = cfg.sound; seenLevel = alarmLevel; seenActive = alarmActive; seenReading = newest;
+}
+
+// ---------------------------------------------------------------------------
 //  Web settings page (runs on your home network: http://nightscout.local
 //  or the IP address shown on the Info screen)
 // ---------------------------------------------------------------------------
@@ -1686,7 +1911,7 @@ button.sec{background:#444}button.dan{background:#a33}.note{color:#888;font-size
 </style></head><body><h1>Nightscout Monitor</h1>)HTML";
 
 void sendPage(const String& msg = "") {
-  String h; h.reserve(6000);
+  String h; h.reserve(9500);
   h += FPSTR(PAGE_HEAD);
   if (msg.length()) h += "<div class=ok>" + htmlEsc(msg) + "</div>";
   if (cfg.webPass.isEmpty())
@@ -1757,6 +1982,30 @@ void sendPage(const String& msg = "") {
   h += "<div><label>Port</label><input name=wgport type=number value=" + String(cfg.wgPort) + "></div></div>";
   if (cfg.wgOn && cfg.webPass.isEmpty()) h += "<div class=note style='color:#fa3'>Set a password below before using remote access.</div>";
   h += "<button>Save VPN settings (restarts)</button></form>";
+
+  // ---- MQTT ----
+  h += "<form method=post action=/mqtt><h2>MQTT status messages</h2>";
+  h += "<div class=note>Status: " + htmlEsc(mqttStatusText()) + "</div>";
+  h += "<div class=chk><input type=checkbox name=mqon";
+  h += cfg.mqOn ? " checked" : "";
+  h += ">Send status to an MQTT broker</div>";
+  h += "<div class=row><div style='flex:3'><label>Broker address</label><input name=mqhost placeholder='192.168.88.10' value=\"" + htmlEsc(cfg.mqHost) + "\"></div>";
+  h += "<div><label>Port</label><input name=mqport type=number min=1 max=65535 value=" + String(cfg.mqPort) + "></div></div>";
+  h += "<div class=row><div><label>User name</label><input name=mquser autocomplete=off value=\"" + htmlEsc(cfg.mqUser) + "\"></div>";
+  h += "<div><label>Password</label><input name=mqpass type=password autocomplete=new-password placeholder='";
+  h += cfg.mqPass.length() ? "saved - leave blank to keep" : "none";
+  h += "'></div></div>";
+  h += "<label>Topic (blank = automatic)</label><input name=mqtopic value=\"" + htmlEsc(cfg.mqTopic) + "\">";
+  h += "<div class=note>Sends to <b>" + htmlEsc(mqttBase()) + "/state</b> and <b>/status</b>.</div>";
+  h += "<div class=chk><input type=checkbox name=mqbg";
+  h += cfg.mqBg ? " checked" : "";
+  h += ">Include glucose readings</div>";
+  h += "<div class=chk><input type=checkbox name=mqvpn";
+  h += cfg.mqVpn ? " checked" : "";
+  h += ">Send only through the WireGuard VPN</div>";
+  h += "<div class=note>MQTT isn't encrypted by itself. Use a broker on your home network, or send it through the VPN. "
+       "Alarm state is always included.</div>";
+  h += "<button>Save MQTT settings (restarts)</button></form>";
 
   // ---- Security ----
   h += "<form method=post action=/security><h2>Settings page password</h2>";
@@ -1836,10 +2085,50 @@ void handleStatus() {
   j["age_min"] = age;
   j["alarm"] = alarmActive ? ALARM_NAMES[alarmLevel] : "";
   j["vpn"] = wgStatusText();
+  j["mqtt"] = mqttStatusText();
   j["sound"] = cfg.sound;
   j["version"] = FW_VERSION;
   String out; serializeJson(j, out);
   server.send(200, "application/json", out);
+}
+
+void sendRestarting() {
+  restartAt = millis() + 2000;
+  server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>"
+              "Saved. Restarting - this page will reload in 20 seconds."
+              "<script>setTimeout(()=>location='/',20000)</script></body>");
+}
+
+void handleMqtt() {
+  if (!authed()) return;
+  String host = server.arg("mqhost"); host.trim();
+  String topic = server.arg("mqtopic"); topic.trim();
+  String user = server.arg("mquser"); user.trim();
+  String pass = server.arg("mqpass");
+  long port = server.arg("mqport").toInt();
+  bool on = server.hasArg("mqon");
+
+  if (host.startsWith("mqtts://") || host.startsWith("ws")) { sendPage("Nothing saved: only plain MQTT (mqtt://, usually port 1883) is supported."); return; }
+  if (host.startsWith("mqtt://")) host = host.substring(7);
+  while (host.endsWith("/")) host.remove(host.length() - 1);
+  int colon = host.lastIndexOf(':');
+  if (colon > 0) { port = host.substring(colon + 1).toInt(); host = host.substring(0, colon); }
+  if (on && host.isEmpty()) { sendPage("Nothing saved: enter the broker's address."); return; }
+  if (port < 1 || port > 65535) { sendPage("Nothing saved: the broker's port must be 1 to 65535."); return; }
+  while (topic.startsWith("/")) topic.remove(0, 1);
+  while (topic.endsWith("/")) topic.remove(topic.length() - 1);
+  if (topic.indexOf('#') >= 0 || topic.indexOf('+') >= 0 || topic.length() > 100) {
+    sendPage("Nothing saved: the topic can't contain # or +, and can be up to 100 characters."); return;
+  }
+
+  cfg.mqOn = on; cfg.mqHost = host; cfg.mqPort = port; cfg.mqTopic = topic;
+  if (user.isEmpty()) cfg.mqPass = "";
+  else if (pass.length()) cfg.mqPass = pass;
+  cfg.mqUser = user;
+  cfg.mqVpn = server.hasArg("mqvpn");
+  cfg.mqBg = server.hasArg("mqbg");
+  saveSettings();
+  sendRestarting();
 }
 
 void handleVpn() {
@@ -1856,10 +2145,7 @@ void handleVpn() {
   if (conf.length()) parseWgConfig(conf);
   cfg.wgOn = server.hasArg("wgon");
   saveSettings();
-  restartAt = millis() + 2000;
-  server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>"
-              "Saved. Restarting - this page will reload in 20 seconds."
-              "<script>setTimeout(()=>location='/',20000)</script></body>");
+  sendRestarting();
 }
 
 void handleSecurity() {
@@ -1945,6 +2231,7 @@ void startWebUi() {
     routesAdded = true;
     server.on("/", HTTP_GET, []() { if (authed()) sendPage(); });
     server.on("/vpn", HTTP_POST, handleVpn);
+    server.on("/mqtt", HTTP_POST, handleMqtt);
     server.on("/sound", HTTP_POST, []() {
       if (!authed()) return;
       cfg.sound = !cfg.sound;
@@ -2405,6 +2692,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) delay(100);
   startWebUi();
+  mqttStart();
 
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
   drawBootMessage("Getting time + readings...");
@@ -2448,6 +2736,7 @@ void loop() {
   updateAlarm();
   updateBacklight();
   updateLed();
+  mqttLoop();
 
   if (restartAt) { /* keep the "Restarting" message up */ }
   else if (needRedraw) drawScreen();

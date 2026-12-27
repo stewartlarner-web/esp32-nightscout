@@ -17,10 +17,13 @@ rely on it to wake them for a low. Treat every change with that in mind.
 |---|---|
 | `NightscoutMonitor/NightscoutMonitor.ino` | Empty on purpose; the Arduino IDE needs it to open the sketch |
 | `NightscoutMonitor/NightscoutMonitor_main.cpp` | All of the code |
+| `NightscoutMonitor/mqtt.h` | Send-only MQTT client (no Arduino code in it, so it can be tested on a PC against mosquitto) |
 | `NightscoutMonitor/config.h` | Pins, timings, defaults, compile-time switches |
 | `TFT_eSPI_User_Setup/User_Setup.h` | Screen setup the user copies into the TFT_eSPI library |
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
+| `CLOUDFLARE-WARP.md` | Remote access with Cloudflare WARP, through a tunnel at home |
+| `MQTT.md` | MQTT set-up, topics and fields |
 
 ## Hardware (don't change without a reason)
 
@@ -61,8 +64,10 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
 - Libraries: TFT_eSPI (Bodmer), XPT2046_Touchscreen (Paul Stoffregen),
   ArduinoJson **7**, WiFiManager (tzapu), WireGuard-ESP32 (Kenta Ida, only when
   `ENABLE_WIREGUARD` is 1).
-- **No compiler is available in the agent workspace.** You can't build or flash.
-  Read changes carefully, keep them small, say plainly that they are untested on
+- Compile both boards before delivering. The Arduino download servers may be
+  blocked in the agent workspace, but the esp32 core 2.0.17 zip, the
+  esp-2021r2-patch5 compilers and the libraries all download from github.com.
+  You still can't flash or run it: say plainly that a release is untested on
   hardware, and tell the user what to check after uploading.
 - Every delivery: update `README.md` if setup steps change, rezip the whole
   folder with the same structure, and keep the `.ino` file name matching its folder.
@@ -76,13 +81,17 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
 - **Settings page** (`http://nightscout.local` or the IP on the Info screen):
   Nightscout URL and token, units, alarm levels, sound on/off, night hours,
   brightness, screen flip, test sound, forget Wi-Fi, password, firmware update,
-  WireGuard settings. Settings persist in `Preferences` (NVS); don't rename
+  WireGuard settings, MQTT settings. Settings persist in `Preferences` (NVS); don't rename
   existing keys or users lose their setup.
 - **Setup flows**: WiFiManager hotspot `Nightscout-Monitor`, on-screen Wi-Fi
   chooser, touch calibration, 3-second hold for the setup menu.
 - **Alarms**: urgent low, low, high, urgent high and no data (stale), with
   speaker, flashing border and LED. Tap to snooze; snoozing urgent also snoozes
   its non-urgent partner.
+- **MQTT** (from 1.0.7): all network work stays in `mqttTask`; `loop()` only
+  builds the message. Send-only: don't subscribe or add remote commands
+  without the user asking. With "only through the VPN" ticked it must never
+  fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
 - **Night mode**: dims between the configured hours; a tap wakes it for
   `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
 
@@ -101,7 +110,7 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   must require the `admin` password before they're reachable from outside the
   home network (WireGuard or anything added later). Don't add a remote feature
   that works with a blank password, and don't log or show secrets (tokens, API
-  secret, WireGuard keys, the page password).
+  secret, WireGuard keys, the MQTT password, the page password).
 - Escape user values put into HTML (`htmlEsc`).
 - The Nightscout connection is TLS without certificate checks. Don't claim it's
   verified.

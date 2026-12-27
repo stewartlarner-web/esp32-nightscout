@@ -3,6 +3,18 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.7 - 2026-12-27
+- New: MQTT status messages, set up on the settings page. Sends the sound
+  mute state, uptime, alarm, latest reading, Wi-Fi, VPN, memory and firmware
+  version every minute, and straight away when the sound, an alarm or the
+  reading changes. See `MQTT.md`. Off until you turn it on.
+- MQTT runs separately from the alarms, so a slow or missing broker can't
+  delay them, and it only sends: nothing on the broker can change the monitor.
+- MQTT can be sent only through the WireGuard VPN, never over plain Wi-Fi.
+- New guide, `CLOUDFLARE-WARP.md`: reaching the settings page and the MQTT
+  broker from anywhere with Cloudflare WARP.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.6 - 2026-12-26
 - Fixes the Waveshare ESP32-S3 board restarting over and over as soon as
   the first readings arrived. The graph and reading are drawn off-screen
