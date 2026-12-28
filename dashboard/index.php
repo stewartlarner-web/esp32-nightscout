@@ -147,7 +147,7 @@ async function api(path, body, raw) {
   let r;
   try {
     r = await fetch("api.php?do=" + path, body === undefined ? {} :
-      { method: "POST", headers: { "X-Dashboard": "1" }, body: raw ? body : JSON.stringify(body) });
+      { method: "POST", headers: { "X-Dashboard": "1", "Content-Type": raw ? "application/octet-stream" : "application/json" }, body: raw ? body : JSON.stringify(body) });
   } catch { throw new Error("Can't reach the dashboard. Is its web server still on?"); }
   let j;
   try { j = await r.json(); } catch { throw Object.assign(new Error(`The web server had a problem (${r.status}).`), { kind: "server" }); }
@@ -207,11 +207,12 @@ function draw() {
       c = { box: el("article", { className: "card" }, el("div"), el("div", { className: "buttons" },
         el("button", { onclick: () => settings(m.id) }, "Settings"),
         el("button", { onclick: () => rename(m.id) }, "Rename"),
+        el("button", { onclick: () => reboot(m.id) }, "Reboot"),
         el("button", { onclick: () => details(m.id) }, "Details"), open)), open };
       cards.set(m.id, c);
     }
     // the buttons stay put; only the text above them is replaced, and only when it changed
-    const sig = JSON.stringify([m, fresh, m.age_s && Math.floor(m.age_s / 60)], (k, v) => k === "age_s" ? undefined : v);
+    const sig = JSON.stringify([m, fresh, m.age_s && Math.floor(m.age_s / 60)], (k, v) => k === "age_s" || k === "sent" || k === "started" ? undefined : v);
     if (sig !== c.sig) {
       c.sig = sig;
       c.box.firstChild.replaceWith(body(m));
@@ -347,6 +348,39 @@ function rename(id) {
   name.select();
 }
 
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+// Whether a monitor has restarted since `before`. Compares its own times, so its clock and the server's needn't agree.
+const restarted = (before, now) => now.started != null && now.started > (before.started || 0) + 5;
+
+function reboot(id) {
+  const m = find(id), title = "Reboot " + m.name;
+  if (!m.state.commands)
+    return show(title, note(`${m.name} is on firmware ${m.state.version}. Rebooting from here needs 1.0.10 or newer.`), closeRow());
+  if (!m.state.commands.includes("reboot"))
+    return show(title, note(`${m.name} isn't set to allow this. On its own page, under MQTT status messages, tick "Allow restart over MQTT". It needs a broker user name and password.`), closeRow());
+  const go = el("button", { className: "main", onclick: async () => {
+    const turn = show(title, note("Sending"), closeRow());
+    const say = (text, error) => turn === shown && dlg.replaceChildren(el("h2", {}, title), note(text, error), closeRow());
+    try {
+      await refresh();
+      const before = find(id);
+      await api("reboot", { id });
+      say("Restarting. This usually takes less than a minute.");
+      for (const end = Date.now() + 120000; Date.now() < end && turn === shown; await pause(3000)) {
+        await refresh();
+        const now = find(id);
+        if (fresh && now && now.link === "online" && restarted(before, now)) return say(`${now.name} has restarted and is back online.`);
+        const said = now && now.sent > before.sent ? now.state.last_command || "" : "";
+        if (said.startsWith("reboot refused")) return say(said.includes("just started")
+          ? "Not rebooted: it only started a moment ago. Try again in a minute." : "Not rebooted: it has an alarm right now.", true);
+      }
+      say("It hasn't come back yet. Check its screen.", true);
+    } catch (e) { say(e.message, true); }
+  } }, "Reboot now");
+  show(title, el("p", { style: "margin-top:12px" }, "It can't sound alarms until it's back, usually in less than a minute."), closeRow(go));
+}
+
 function details(id) {
   const m = find(id);
   const host = el("input", { value: m.own_address, placeholder: m.address || "192.168.88.20" });
@@ -415,7 +449,6 @@ $("fwfile").addEventListener("change", async ev => {
   $("fwfile").disabled = false;
   refresh();
 });
-const pause = ms => new Promise(done => setTimeout(done, ms));
 
 // Sends the file to one monitor, then waits for MQTT to say it's back on the new version
 async function updateOne(step, version) {
@@ -423,14 +456,14 @@ async function updateOne(step, version) {
   step.result = "running";
   tell("Sending. This can take a minute. Don't unplug it");
   await refresh();
-  const began = data.now;
+  const before = find(step.id);
   // A web server that gave up waiting (kind "server") may still have sent it all, so let MQTT decide
   try { await api("update", { id: step.id, version }); } catch (e) { if (e.kind !== "server") throw e; }
   tell("Restarting");
   for (const end = Date.now() + 180000; Date.now() < end; await pause(3000)) {
     await refresh();
     const m = find(step.id);
-    if (!fresh || !m || m.link !== "online" || m.started == null || m.started < began) continue;
+    if (!fresh || !m || m.link !== "online" || !restarted(before, m)) continue;
     if (m.state.version !== version) throw new Error(`It restarted but is still on ${m.state.version}.`);
     step.result = "done";
     return tell(`Now on ${version}`);

@@ -1,13 +1,14 @@
 <?php
 // Nightscout Monitor dashboard: everything behind the web page.
 // It reads each monitor's state from the MQTT broker, and changes settings or
-// updates firmware through the monitor's own settings page. The monitors never
-// take orders from MQTT. Needs PHP 7.4 or newer and no extensions. See README.md.
+// updates firmware through the monitor's own settings page. The only order it
+// sends over MQTT is "reboot". Needs PHP 7.4 or newer and no extensions. See README.md.
 
 const DATA_DIR = __DIR__ . '/data';
 const STALE_MINUTES = 15;        // same as STALE_MINUTES in the sketch
 const QUIET_SECONDS = 180;       // online monitors send every minute; flag one that has stopped
 const CACHE_SECONDS = 2;         // several open pages share one look at the broker
+const CACHE_SECONDS_WSS = 5;     // over the internet each look takes longer
 const SCAN_SECONDS = 60;         // how often to look for monitors with a topic of their own
 const LOGIN_DAYS = 30;
 const MAX_FIRMWARE = 0x1E0000;   // app partition size with "Minimal SPIFFS"
@@ -48,9 +49,33 @@ function setup_problem()
     if (!is_array($c) || strlen((string)($c['page_password'] ?? '')) < 8)
         return 'Open config.php in a text editor and choose a page password of 8 characters or more.';
     if (trim((string)($c['mqtt_host'] ?? '')) === '') return 'Open config.php in a text editor and enter your MQTT broker\'s address.';
+    try {
+        if (broker_address()['tls'] && !extension_loaded('openssl')) return 'A wss:// broker address needs PHP\'s openssl extension.';
+        if (broker_address()['tls'] && ((string)($c['mqtt_user'] ?? '') === '' || (string)($c['mqtt_password'] ?? '') === ''))
+            return 'Enter the broker\'s user name and password in config.php. A wss:// broker can be reached from the internet, so it must have a login.';
+    } catch (Problem $e) {
+        return 'Check mqtt_host in config.php: ' . $e->getMessage();
+    }
     if (!is_dir(DATA_DIR) || !is_writable(DATA_DIR))
         return 'The web server can\'t save in the "data" folder. On Linux, run: sudo chown www-data ' . DATA_DIR;
     return '';
+}
+
+/**
+ * Where the broker is. A plain address means plain MQTT on mqtt_port. A full one,
+ * wss://host[:port][/path], means MQTT inside a secure web connection; the port is
+ * 443 and the path /mqtt unless it says otherwise. The monitors read it the same way.
+ */
+function broker_address()
+{
+    $a = trim((string)config()['mqtt_host']);
+    if (strpos($a, 'mqtt://') === 0) $a = rtrim(substr($a, 7), '/');
+    if (strpos($a, '://') === false) return ['host' => $a, 'port' => (int)config()['mqtt_port'], 'path' => null, 'tls' => false];
+    if (!preg_match('~^(wss?)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(/[^\s]*)?$~Di', $a, $m))
+        throw new Problem('use a plain address such as 192.168.88.10, or one like wss://mqtt.example.com.');
+    $tls = strtolower($m[1]) === 'wss';
+    $path = $m[4] ?? '';
+    return ['host' => $m[2], 'port' => (int)($m[3] ?? 0) ?: ($tls ? 443 : 80), 'path' => $path === '' || $path === '/' ? '/mqtt' : $path, 'tls' => $tls];
 }
 
 // Saved files start with this line, so opening one in a browser shows nothing.
@@ -151,6 +176,8 @@ class Mqtt
 {
     private $s;
     private $until;
+    private $web = false;                        // inside a WebSocket (ws:// or wss://)
+    private $in = '';                            // what has arrived in WebSocket frames but isn't read yet
 
     private static function str($s)
     {
@@ -167,6 +194,11 @@ class Mqtt
             $len .= chr($b | ($n ? 0x80 : 0));
         } while ($n);
         $out = chr($first) . $len . $body;
+        $this->write($this->web ? self::frame(0x2, $out) : $out);
+    }
+
+    private function write($out)
+    {
         while ($out !== '') {
             $w = @fwrite($this->s, $out);
             if (!$w) throw new Problem('connection lost');
@@ -174,7 +206,36 @@ class Mqtt
         }
     }
 
+    /** One WebSocket frame. Clients have to scramble theirs with a random mask. */
+    private static function frame($kind, $data)
+    {
+        $n = strlen($data);
+        $mask = random_bytes(4);
+        return chr(0x80 | $kind) . ($n < 126 ? chr(0x80 | $n) : ($n < 65536 ? "\xFE" . pack('n', $n) : "\xFF" . pack('J', $n)))
+            . $mask . ($data ^ str_pad('', $n, $mask));
+    }
+
     private function exact($n)
+    {
+        if (!$this->web) return $this->raw($n);
+        while (strlen($this->in) < $n) {
+            list(, $a, $b) = unpack('C2', $this->raw(2));
+            $len = $b & 0x7F;
+            if ($len === 126) $len = unpack('n', $this->raw(2))[1];
+            elseif ($len === 127) $len = unpack('J', $this->raw(8))[1];
+            if ($b & 0x80 || $len < 0 || $len > 1 << 24) throw new Problem('the server\'s reply isn\'t MQTT');
+            $data = $len ? $this->raw($len) : '';
+            $kind = $a & 0x0F;
+            if ($kind === 8) throw new Problem('connection lost');
+            if ($kind === 9) $this->write(self::frame(0xA, $data));
+            elseif ($kind < 3) $this->in .= $data;
+        }
+        $out = substr($this->in, 0, $n);
+        $this->in = (string)substr($this->in, $n);
+        return $out;
+    }
+
+    private function raw($n)
     {
         $buf = '';
         while (strlen($buf) < $n) {
@@ -211,12 +272,24 @@ class Mqtt
     public function __construct($seconds = 8)
     {
         $c = config();
-        $host = trim($c['mqtt_host']);
-        $port = (int)$c['mqtt_port'];
+        $a = broker_address();
+        list('host' => $host, 'port' => $port) = $a;
         $this->until = microtime(true) + $seconds;
         if (!filter_var($host, FILTER_VALIDATE_IP) && gethostbyname($host) === $host) throw new Problem("can't find $host");
-        $this->s = @stream_socket_client("tcp://$host:$port", $no, $why, 4);
+        // the certificate has to be a real one, and for this name
+        $safe = stream_context_create(['ssl' => ['peer_name' => $host, 'verify_peer' => true, 'verify_peer_name' => true, 'SNI_enabled' => true]]);
+        $this->s = @stream_socket_client("tcp://$host:$port", $no, $why, 4, STREAM_CLIENT_CONNECT, $safe);
         if (!$this->s) throw new Problem("no answer from $host:$port");
+        if ($a['tls']) {
+            stream_set_timeout($this->s, 5);
+            error_clear_last();
+            if (@stream_socket_enable_crypto($this->s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT) !== true) {
+                $why = error_get_last()['message'] ?? '';
+                throw new Problem(stripos($why, 'certificate') !== false || stripos($why, 'peer') !== false
+                    ? "$host's security certificate can't be trusted" : "$host:$port didn't make a secure connection");
+            }
+        }
+        if ($a['path'] !== null) $this->open_web($host, $port, $a);
         $user = (string)$c['mqtt_user'];
         $pass = (string)$c['mqtt_password'];
         $flags = 0x02 | ($user !== '' ? 0x80 : 0) | ($user !== '' && $pass !== '' ? 0x40 : 0);
@@ -226,6 +299,27 @@ class Mqtt
         if ($first !== 0x20 || strlen($ack) !== 2) throw new Problem('the server\'s reply isn\'t MQTT');
         if ($ack[1] === "\x04" || $ack[1] === "\x05") throw new Problem('the broker refused the user name or password');
         if ($ack[1] !== "\0") throw new Problem('the broker refused the connection');
+    }
+
+    /** Turns the connection into a WebSocket. */
+    private function open_web($host, $port, $a)
+    {
+        $key = base64_encode(random_bytes(16));
+        $this->write("GET {$a['path']} HTTP/1.1\r\nHost: $host" . ($port === ($a['tls'] ? 443 : 80) ? '' : ":$port")
+            . "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n"
+            . "Sec-WebSocket-Protocol: mqtt\r\nUser-Agent: NightscoutDashboard\r\n\r\n");
+        $head = '';
+        while (substr($head, -4) !== "\r\n\r\n") {
+            if (strlen($head) > 16384) throw new Problem("$host isn't offering MQTT over WebSockets");
+            $head .= $this->raw(1);
+        }
+        $code = preg_match('/^HTTP\/1\.[01] ([0-9]{3})/', $head, $m) ? (int)$m[1] : 0;
+        if ($code >= 500) throw new Problem("$host answered with error $code: the tunnel or the broker behind it is down");
+        if (in_array($code, [301, 302, 303, 307, 401, 403], true)) throw new Problem("$host wants a sign-in or is blocking us (code $code)");
+        $accept = base64_encode(sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', true));
+        if ($code !== 101 || !preg_match('/^Sec-WebSocket-Accept: *' . preg_quote($accept, '/') . '\s*$/mi', $head))
+            throw new Problem("$host isn't offering MQTT over WebSockets" . ($code ? " (code $code)" : ''));
+        $this->web = true;
     }
 
     /** topic => message, for everything the broker has kept on these topics */
@@ -243,7 +337,7 @@ class Mqtt
                 $w = $e = null;
                 $left = $end - microtime(true);
                 if ($left <= 0) break;
-                if (!stream_get_meta_data($this->s)['unread_bytes'] && !stream_select($r, $w, $e, 0, (int)($left * 1e6))) break;
+                if ($this->in === '' && !stream_get_meta_data($this->s)['unread_bytes'] && !stream_select($r, $w, $e, 0, (int)($left * 1e6))) break;
             }
             list($first, $body) = $this->packet();
             if ($first >> 4 === 13) {
@@ -261,6 +355,11 @@ class Mqtt
     public function forget($topic)
     {
         $this->send(0x31, self::str($topic));    // an empty kept message = the broker forgets it
+    }
+
+    public function command($id, $order)
+    {
+        $this->send(0x30, self::str("$id/command") . $order);   // never kept by the broker, or it would repeat for ever
     }
 
     public function close()
@@ -293,7 +392,7 @@ function look($fresh = false)
     $l = lock('cache');
     $c = load_file('cache') + ['at' => 0, 'scan' => 0, 'ok' => false, 'text' => '', 'monitors' => []];
     $now = microtime(true);
-    if (!$fresh && $now - $c['at'] < CACHE_SECONDS && $c['at'] <= $now) return $c;
+    if (!$fresh && $now - $c['at'] < (broker_address()['tls'] ? CACHE_SECONDS_WSS : CACHE_SECONDS) && $c['at'] <= $now) return $c;
     $scan = $now - $c['scan'] > SCAN_SECONDS || $c['scan'] > $now;
     try {
         // "#" also finds monitors with a topic of their own, but on a busy broker it's a lot to read, so not every time
@@ -413,7 +512,7 @@ function view($id, $m, $broker_ok)
     }
     $own = own($id);
     return ['id' => $id, 'name' => name_of($id), 'link' => $link, 'age_s' => $age, 'stale' => $stale, 'issues' => $issues,
-        'started' => $m['sent'] === null ? null : $m['sent'] - $s['uptime_s'],
+        'sent' => $m['sent'], 'started' => $m['sent'] === null ? null : $m['sent'] - $s['uptime_s'],
         'address' => address_of($id, $s), 'own_address' => $own['host'] ?? '', 'has_password' => isset($own['password']), 'state' => $s];
 }
 

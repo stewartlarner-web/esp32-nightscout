@@ -96,8 +96,11 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   without the user asking. With "only through the VPN" ticked it must never
   fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
 - **Dashboard** (`dashboard/`): reads state from MQTT, but changes settings and
-  firmware over HTTP through the monitor's settings page, so MQTT stays
-  send-only. It depends on the `/save` form's field names, the
+  firmware over HTTP through the monitor's settings page. The only thing it
+  sends over MQTT is `reboot` to `<topic>/command`, never retained, and only when
+  the state message's `commands` list contains `reboot`. The broker address is
+  read the same way in both places: a plain host, or `wss://host[:port][/path]`
+  with 443 and `/mqtt` as defaults. It depends on the `/save` form's field names, the
   "Sends to <b>topic/state</b>" line (how it checks it has the right monitor),
   `class=ok` messages, and the "Running version <b>" text (how it reads a
   firmware file's version). Change those in both places.

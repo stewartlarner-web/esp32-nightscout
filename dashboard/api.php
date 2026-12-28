@@ -21,7 +21,7 @@ function answer($do, $post, $q)
             usort($views, function ($a, $b) {
                 return strcasecmp($a['name'], $b['name']) ?: strcmp($a['id'], $b['id']);
             });
-            return ['now' => microtime(true), 'broker' => ['ok' => $look['ok'], 'text' => $look['text']],
+            return ['broker' => ['ok' => $look['ok'], 'text' => $look['text']],
                 'monitors' => $views, 'file' => load_file('firmware') ?: null];
         }
         if ($do === 'settings') return (new MonitorPage($id, known(look(), $id)['state']))->read();
@@ -61,16 +61,37 @@ function answer($do, $post, $q)
                 $mq = new Mqtt();
                 $mq->forget("$id/state");
                 $mq->forget("$id/status");
+                $kept = $mq->collect(["$id/state"]);
                 $mq->close();
             } catch (Problem $e) {
                 throw new Problem('Not removed: the broker isn\'t connected.');
             }
+            if (($kept["$id/state"] ?? '') !== '') throw new Problem('Not removed: the broker doesn\'t let this login delete it.');
             $l = lock('cache');
             $c = load_file('cache');
             unset($c['monitors'][$id]);
             save_file('cache', $c);
             fclose($l);
             set_own($id, ['name' => '', 'host' => '', 'password' => '']);
+            return [];
+
+        case 'reboot':
+            not_updating($id);
+            $look = look(true);
+            $m = known($look, $id);
+            if (link_of($m, $look['ok']) !== 'online') throw new Problem('Not rebooted: it isn\'t online.');
+            if (!isset($m['state']['commands'])) throw new Problem('Its firmware is too old for this. It needs 1.0.10 or newer.');
+            if (!in_array('reboot', (array)$m['state']['commands'], true))
+                throw new Problem('It isn\'t set to allow this. Tick "Allow restart over MQTT" on its own page.');
+            if (in_array($m['state']['alarm'], ['LOW', 'URGENT LOW'], true))
+                throw new Problem('Not rebooted: it has a low alarm right now, and it can\'t sound alarms while restarting.');
+            try {
+                $mq = new Mqtt();
+                $mq->command($id, 'reboot');
+                $mq->close();
+            } catch (Problem $e) {
+                throw new Problem('Not rebooted: ' . $e->getMessage());
+            }
             return [];
 
         case 'update':
