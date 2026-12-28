@@ -2087,10 +2087,12 @@ void mqttLoop() {
   if (mqttRebootAsked) {
     mqttRebootAsked = false;
     if (restartAt) { /* already on its way */ }
-    else if (alarmActive || alarmLevel == AL_LOW || alarmLevel == AL_URGENT_LOW) mqttLastCommand = "reboot refused: alarm";
+    // Obeyed during alarms too, by request. Snoozes aren't kept, so an
+    // alarm that still applies sounds again after the restart.
     else if (esp_timer_get_time() < 60 * 1000000LL) mqttLastCommand = "reboot refused: just started";
     else {
       mqttLastCommand = "reboot accepted";
+      stopSound();                              // don't leave a note stuck on
       drawMessage("Restarting...", "Asked to over MQTT");
       restartAt = millis() + 2000;
     }

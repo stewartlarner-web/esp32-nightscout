@@ -74,9 +74,10 @@ mosquitto_pub -h BROKER -u USER -P PASSWORD -t nightscout-monitor/a1b2c3/command
 Never send it with the retain option (`-r`). The monitor ignores retained
 commands, because they would come back after every restart.
 
-It refuses while an alarm is sounding, during a low even if snoozed, and in
-its first minute after starting. The monitor can't sound alarms while it
-restarts.
+It works during alarms too, and is only refused in the first minute after
+starting. The monitor can't sound alarms while it restarts. Snoozes are
+forgotten, so if glucose is still low or high, the alarm starts again as soon
+as the monitor has fetched a reading. If the sound was off, it stays off.
 
 **Who can send it:** anyone who can log in to the broker, unless you limit
 them. To let only the web page's login send commands, save this as
@@ -121,7 +122,7 @@ To watch it: `mosquitto_sub -h BROKER -u USER -P PASSWORD -t 'nightscout-monitor
 | `last_restart` | `power on`, `restart`, `crash`, `watchdog`, `low voltage` or `other` |
 | `version`, `board` | Firmware version and board |
 | `commands` | What `.../command` accepts now: `["reboot"]`, or empty if it isn't allowed |
-| `last_command` | What came of the last command, such as `reboot accepted` or `reboot refused: alarm` |
+| `last_command` | What came of the last command, such as `reboot accepted` or `reboot refused: just started` |
 | `alarm` | `none`, `URGENT LOW`, `LOW`, `HIGH`, `URGENT HIGH` or `NO DATA` |
 | `alarm_snoozed`, `snooze_left_s` | Whether that alarm is snoozed, and for how much longer |
 | `alarm_count`, `last_alarm`, `last_alarm_time` | Alarms since it started, and which was the latest and when. The same alarm coming back after a snooze isn't counted again |

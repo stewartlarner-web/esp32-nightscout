@@ -92,7 +92,8 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   during an alarm snoozes, wherever it lands; it never turns the sound off.
 - **MQTT** (from 1.0.7): all network work stays in `mqttTask`; `loop()` only
   builds the message. The only remote command is `reboot` on `<topic>/command` (off
-  by default, needs a login, never obeyed if retained or during an alarm).
+  by default, needs a login, never obeyed if retained; allowed during
+  alarms because the user asked).
   Don't add others without the user asking. With "only through the VPN" ticked it must never
   fall back to plain Wi-Fi. WSS
   checks the certificate, and gives its memory back if Nightscout is short of
