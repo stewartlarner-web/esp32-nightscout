@@ -534,6 +534,9 @@ function view($id, $m, $broker_ok)
     if (!empty($s['sound_fault'])) $issue('critical', 'The speaker isn\'t working');
     if ($s['muted']) $issue('critical', 'Alarm sound is off');
     if ($link === 'online') {
+        // new settings or firmware that didn't work, which can be up to 10 minutes after the change
+        if (is_string($s['last_command'] ?? null) && strpos($s['last_command'], ' undone: ') !== false)
+            $issue('warning', ucfirst(substr($s['last_command'], 0, 200)));
         if (($s['nightscout_ok'] ?? null) === false) {
             $why = is_string($s['nightscout_error'] ?? null) && $s['nightscout_error'] !== '' ? $s['nightscout_error'] : 'no reply';
             $issue('warning', "Can't get readings from Nightscout: $why");

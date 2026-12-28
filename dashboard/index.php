@@ -544,7 +544,7 @@ async function updateOne(step, version) {
     if (via === "mqtt" && m && m.link === "online" && !restarted(before, m))
       tell(m.state.alarm !== "none" && !m.state.alarm_snoozed ? "Sent. It restarts when its alarm stops" : "Sent. Restarting");
     if (!fresh || !m || m.link !== "online" || !restarted(before, m)) continue;
-    if (m.state.version !== version) throw new Error(`It restarted but is still on ${m.state.version}.`);
+    if (m.state.version !== version) throw new Error(`It restarted but is still on ${m.state.version}.` + (/ undone: /.test(m.state.last_command) ? ` It says: ${m.state.last_command}.` : ""));
     step.result = "done";
     return tell(`Now on ${version}`);
   }
