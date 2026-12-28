@@ -373,12 +373,14 @@ function reboot(id) {
         if (fresh && now && now.link === "online" && restarted(before, now)) return say(`${now.name} has restarted and is back online.`);
         const said = now && now.sent > before.sent ? now.state.last_command || "" : "";
         if (said.startsWith("reboot refused")) return say(said.includes("just started")
-          ? "Not rebooted: it only started a moment ago. Try again in a minute." : "Not rebooted: it has an alarm right now.", true);
+          ? "Not rebooted: it only started a moment ago. Try again in a minute." : `Not rebooted: it has an alarm right now, and firmware ${now.state.version} refuses then. Version 1.0.11 or newer allows it.`, true);
       }
       say("It hasn't come back yet. Check its screen.", true);
     } catch (e) { say(e.message, true); }
   } }, "Reboot now");
-  show(title, el("p", { style: "margin-top:12px" }, "It can't sound alarms until it's back, usually in less than a minute."), closeRow(go));
+  const alarm = m.state.alarm !== "none" && m.state.alarm.toLowerCase();
+  show(title, alarm && note(`${m.name} has an alarm right now: ${alarm}.`, true),
+    el("p", { style: "margin-top:12px" }, "It can't sound alarms until it's back, usually in less than a minute."), closeRow(go));
 }
 
 function details(id) {

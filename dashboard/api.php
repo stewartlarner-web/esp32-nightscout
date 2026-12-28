@@ -83,8 +83,6 @@ function answer($do, $post, $q)
             if (!isset($m['state']['commands'])) throw new Problem('Its firmware is too old for this. It needs 1.0.10 or newer.');
             if (!in_array('reboot', (array)$m['state']['commands'], true))
                 throw new Problem('It isn\'t set to allow this. Tick "Allow restart over MQTT" on its own page.');
-            if (in_array($m['state']['alarm'], ['LOW', 'URGENT LOW'], true))
-                throw new Problem('Not rebooted: it has a low alarm right now, and it can\'t sound alarms while restarting.');
             try {
                 $mq = new Mqtt();
                 $mq->command($id, 'reboot');

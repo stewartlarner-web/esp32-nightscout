@@ -9,8 +9,9 @@ phone.
 - **Settings and firmware** go straight to each monitor's own settings page.
 - **Reboot** is sent over MQTT, to monitors on firmware 1.0.10 or newer
   with **Allow restart over MQTT** ticked on their own settings page. It's off
-  until you tick it. A monitor with an alarm going refuses, because it can't
-  sound alarms while it restarts.
+  until you tick it. The page warns you if the monitor has an alarm, because it
+  can't sound alarms while it restarts. Firmware 1.0.10 refuses during an alarm;
+  1.0.11 and newer allow it.
 
 It's a hobby display. Don't rely on it for alarms.
 
