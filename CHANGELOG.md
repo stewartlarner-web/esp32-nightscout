@@ -3,6 +3,17 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.10 - 2026-12-28
+- MQTT can now reach a broker behind a Cloudflare Tunnel: enter an address like
+  `wss://mqtt.example.com`. The connection is encrypted, and the certificate
+  is checked. Plain MQTT works as before.
+- WSS needs about 45 KB of memory. It pauses if that would leave too little
+  for fetching readings.
+- New *Allow restart over MQTT* setting, off to begin with. The monitor then
+  restarts when `reboot` is sent to its command topic, but not during an alarm
+  or a low. See `MQTT.md`.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.9 - 2026-12-27
 - New speaker button next to the clock on every screen: one tap turns the
   alarm sound off, another turns it back on. It's red with a cross while the

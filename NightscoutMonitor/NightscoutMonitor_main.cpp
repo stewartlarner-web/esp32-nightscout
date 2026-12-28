@@ -39,6 +39,8 @@
 #include <Update.h>
 #include <WiFiUdp.h>
 #include "lwip/netif.h"
+#include "esp_tls.h"
+#include "esp_crt_bundle.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/version.h"
 #if ENABLE_WIREGUARD
@@ -107,6 +109,7 @@ struct Settings {
   int    mqPort;
   bool   mqVpn;                              // send only through the WireGuard tunnel
   bool   mqBg;                               // include glucose readings
+  bool   mqCmd;                              // allow the restart command
 } cfg;
 
 WebServer server(80);
@@ -457,6 +460,7 @@ void loadSettings() {
   cfg.mqTopic    = prefs.getString("mqtopic", "");
   cfg.mqVpn      = prefs.getBool("mqvpn", false);
   cfg.mqBg       = prefs.getBool("mqbg", true);
+  cfg.mqCmd      = prefs.getBool("mqcmd", false);
   prefs.end();
 }
 
@@ -492,6 +496,7 @@ void saveSettings() {
   prefs.putString("mqtopic", cfg.mqTopic);
   prefs.putBool("mqvpn", cfg.mqVpn);
   prefs.putBool("mqbg", cfg.mqBg);
+  prefs.putBool("mqcmd", cfg.mqCmd);
   prefs.end();
 }
 
@@ -1756,11 +1761,18 @@ void parseWgConfig(const String& txt) {
 //  MQTT status messages
 //  <topic>/status  "online", or "offline" (sent by the broker if we vanish)
 //  <topic>/state   everything else, as JSON
+//  <topic>/command listened to only if allowed in settings; "reboot" restarts
 //  loop() only builds the message; mqttTask does all the network work.
 // ---------------------------------------------------------------------------
 volatile MqttState mqttState = MQ_OFF;
 volatile uint32_t  mqttConnects = 0;      // goes up on each new connection
-bool               mqttViaVpn = false;    // fixed at start-up
+bool               mqttViaVpn = false;    // these three are fixed at start-up
+bool               mqttWss = false;
+String             mqttWhere;             // "host:port"
+volatile int       mqttHttpCode = 0;      // the web server's answer when WSS was refused
+volatile bool      mqttListening = false; // the broker accepted our request for commands
+volatile bool      mqttRebootAsked = false;
+String             mqttLastCommand;       // what came of the last command
 QueueHandle_t      mqttQueue = nullptr;   // one waiting message (char*, freed by the task)
 
 // Blank = a name of its own for each monitor, so several can share a broker.
@@ -1781,9 +1793,12 @@ String mqttStatusText() {
     case MQ_VPN_OFF:    return "waiting - WireGuard is turned off";
     case MQ_NO_VPN:     return "waiting for the VPN to connect";
     case MQ_CONNECTING: return "connecting";
-    case MQ_CONNECTED:  return mqttViaVpn ? "connected through the VPN" : "connected";
-    case MQ_NO_HOST:    return "can't find " + cfg.mqHost;
-    case MQ_NO_ANSWER:  return "no answer from " + cfg.mqHost + ":" + String(cfg.mqPort);
+    case MQ_CONNECTED:  return mqttViaVpn ? "connected through the VPN" : mqttWss ? "connected securely (WSS)" : "connected";
+    case MQ_NO_HOST:    return "can't find " + mqttWhere;
+    case MQ_NO_ANSWER:  return "no answer from " + mqttWhere;
+    case MQ_BAD_CERT:   return "couldn't trust the certificate from " + mqttWhere;
+    case MQ_NO_WEBSOCKET: return "the web server didn't pass it on to the broker (code " + String(mqttHttpCode) + ")";
+    case MQ_LOW_MEMORY: return "paused - not enough free memory, and readings come first";
     case MQ_BAD_LOGIN:  return "broker refused the user name or password";
     case MQ_REFUSED:    return "broker refused the connection";
     case MQ_NO_MEMORY:  return "not enough memory to start";
@@ -1809,12 +1824,78 @@ MqttState mqttGate() {
   return MQ_CONNECTING;
 }
 
+// Encrypted connection for WSS. The certificate and host name are checked
+// against the list of trusted authorities built into the esp32 core.
+class MqttTlsStream : public MqttStream {
+  esp_tls_t* tls = nullptr;
+  int fd = -1;
+public:
+  ~MqttTlsStream() { close(); }
+  void close() override { if (tls) { esp_tls_conn_destroy(tls); tls = nullptr; } fd = -1; }
+  bool wait(bool forWrite, uint32_t ms) override {
+    if (!tls) return false;
+    if (!forWrite && esp_tls_get_bytes_avail(tls) > 0) return true;   // already decrypted
+    return mqttWaitFd(fd, forWrite, ms);
+  }
+  int result(int n) {
+    if (n > 0) return n;
+    return n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE ? 0 : -1;
+  }
+  int read(void* buf, size_t len) override { return result(esp_tls_conn_read(tls, buf, len)); }
+  int write(const void* buf, size_t len) override { return result(esp_tls_conn_write(tls, buf, len)); }
+
+  MqttState open(const MqttOptions& o) override {
+    close();
+    esp_tls_cfg_t c = {};
+    c.crt_bundle_attach = esp_crt_bundle_attach;
+    c.non_block = true;
+    c.timeout_ms = o.timeoutMs;
+    tls = esp_tls_init();
+    if (!tls) return MQ_LOW_MEMORY;
+    uint32_t start = millis();
+    int r;
+    while ((r = esp_tls_conn_new_async(o.host.c_str(), o.host.size(), o.port, &c, tls)) == 0) {
+      if (elapsed(start, o.timeoutMs * 2)) { close(); return MQ_NO_ANSWER; }
+      delay(10);
+    }
+    if (r > 0 && esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK) return MQ_CONNECTED;
+
+    esp_tls_error_handle_t h = nullptr;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    esp_tls_get_error_handle(tls, &h);
+#else
+    h = tls->error_handle;
+#endif
+    int code = 0, flags = 0;
+    esp_err_t err = h ? esp_tls_get_and_clear_last_error(h, &code, &flags) : ESP_FAIL;
+    Serial.printf("MQTT: secure connection failed, error %x, code %x, flags %x\n", err, code, flags);
+    close();
+    code = abs(code);
+    if (err == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) return MQ_NO_HOST;
+    if (code == 0x7F00 || code == 0x2880) return MQ_LOW_MEMORY;                 // out of memory
+    if (flags || (code >= 0x2080 && code <= 0x3000)) return MQ_BAD_CERT;        // certificate errors
+    return MQ_NO_ANSWER;
+  }
+};
+
+// Runs in the MQTT task; loop() decides whether to obey. A retained command
+// would come back after every restart, so those are never obeyed.
+void mqttCommand(const std::string&, const std::string& msg, bool retained) {
+  if (!retained && msg == "reboot") mqttRebootAsked = true;
+}
+
 // opt never changes once this is running (saving MQTT or VPN settings restarts the monitor)
 void mqttTask(void* arg) {
   MqttOptions opt = *(MqttOptions*)arg;
   delete (MqttOptions*)arg;
   const std::string stateTopic = std::string(mqttBase().c_str()) + "/state";
-  MqttLink link;
+  const std::string commandTopic = std::string(mqttBase().c_str()) + "/command";
+  const bool commands = cfg.mqCmd;
+  MqttPlainStream plain;
+  MqttTlsStream secure;
+  MqttLink link(opt.wss ? (MqttStream&)secure : (MqttStream&)plain);
+  link.onMessage = mqttCommand;
+  int lowChecks = 0;
   uint32_t lastTry = 0, retryMs = 0;
   for (;;) {
     char* msg = nullptr;
@@ -1827,17 +1908,33 @@ void mqttTask(void* arg) {
       retryMs = 0;
     } else if (link.up()) {
       if (!link.loop(millis())) mqttState = MQ_LOST;
+      // Readings come first: give the memory back if there's too little left
+      // for Nightscout. Dips while it's being checked are normal, so skip those.
+      bool low = opt.wss && !job.running && (ESP.getFreeHeap() < WSS_KEEP_HEAP || ESP.getMaxAllocHeap() < 20000);
+      lowChecks = low ? lowChecks + 1 : 0;
+      if (lowChecks >= 10) {
+        link.close();
+        mqttState = MQ_LOW_MEMORY;
+        lastTry = millis(); retryMs = WSS_BACKOFF_MS;
+        lowChecks = 0;
+      }
+    } else if (elapsed(lastTry, retryMs) && opt.wss && (ESP.getFreeHeap() < WSS_START_HEAP || ESP.getMaxAllocHeap() < 40000)) {
+      if (!job.running) { mqttState = MQ_LOW_MEMORY; lastTry = millis(); retryMs = 60000; }
     } else if (elapsed(lastTry, retryMs)) {
       if (mqttViaVpn) opt.iface = wgIfName().c_str();
       if (retryMs == 0) mqttState = MQ_CONNECTING;    // later tries keep showing the last problem
-      MqttState r = link.connect(opt, millis());
+      MqttState r = link.connect(opt, []() -> uint32_t { return millis(); });
+      mqttHttpCode = link.httpCode;
       if (r == MQ_CONNECTED && !link.publish(opt.willTopic, "online", true)) r = MQ_LOST;
+      if (r == MQ_CONNECTED && commands && !link.subscribe(commandTopic)) r = MQ_LOST;
       lastTry = millis();
       retryMs = r == MQ_CONNECTED ? 5000 : min((uint32_t)60000, retryMs + 10000);
       mqttState = r;
       if (r == MQ_CONNECTED) mqttConnects = mqttConnects + 1;
       Serial.printf("MQTT: %s\n", r == MQ_CONNECTED ? "connected" : "not connected");
     }
+
+    mqttListening = link.subscribed();
 
     if (msg) {
       if (link.up() && !link.publish(stateTopic, msg, true)) mqttState = MQ_LOST;
@@ -1851,18 +1948,22 @@ void mqttStart() {
   if (cfg.mqHost.isEmpty()) { mqttState = MQ_NOT_SET_UP; return; }
   mqttViaVpn = cfg.mqVpn;
   MqttOptions* o = new MqttOptions();
+  if (mqttParseAddress(cfg.mqHost.c_str(), cfg.mqPort, *o)) { delete o; mqttState = MQ_NOT_SET_UP; return; }
+  if (o->wss && mqttViaVpn) { delete o; mqttState = MQ_NOT_SET_UP; return; }   // can't be saved this way
+  mqttWss = o->wss;
+  mqttWhere = String(o->host.c_str()) + ":" + String(o->port);
+  o->random = esp_random;
   String base = mqttBase();
   uint64_t mac = ESP.getEfuseMac();
   char id[32];
   snprintf(id, sizeof(id), "nsmon-%04x%08x", (unsigned)(mac >> 32) & 0xFFFF, (unsigned)mac);
-  o->host = cfg.mqHost.c_str(); o->port = cfg.mqPort;
   o->user = cfg.mqUser.c_str(); o->pass = cfg.mqPass.c_str();
   o->clientId = id;
   o->willTopic = std::string(base.c_str()) + "/status";
   o->willMessage = "offline";
   mqttState = MQ_CONNECTING;
   mqttQueue = xQueueCreate(1, sizeof(char*));
-  if (!mqttQueue || xTaskCreatePinnedToCore(mqttTask, "mqtt", 6144, o, 1, nullptr, 0) != pdPASS) {
+  if (!mqttQueue || xTaskCreatePinnedToCore(mqttTask, "mqtt", o->wss ? 10240 : 6144, o, 1, nullptr, 0) != pdPASS) {
     Serial.println("MQTT: not enough memory to start");
     delete o;
     mqttState = MQ_NO_MEMORY;
@@ -1906,6 +2007,9 @@ String mqttStateJson() {
   j["uptime_s"] = (uint32_t)(esp_timer_get_time() / 1000000);
   if (timeValid()) j["started_at"] = nowEpoch() - (uint32_t)(esp_timer_get_time() / 1000000);
   j["last_restart"] = resetReasonText();
+  JsonArray commands = j["commands"].to<JsonArray>();   // what <topic>/command will accept
+  if (mqttListening) commands.add("reboot");
+  if (mqttLastCommand.length()) j["last_command"] = mqttLastCommand;
   j["muted"] = !cfg.sound;
   if (soundFault) j["sound_fault"] = true;
 
@@ -1979,12 +2083,28 @@ String mqttStateJson() {
 // Sends the state every MQTT_INTERVAL_MS, and straight away when the sound,
 // an alarm or the reading changes, or after a new connection.
 void mqttLoop() {
+  static bool commandDone = false;
+  if (mqttRebootAsked) {
+    mqttRebootAsked = false;
+    if (restartAt) { /* already on its way */ }
+    else if (alarmActive || alarmLevel == AL_LOW || alarmLevel == AL_URGENT_LOW) mqttLastCommand = "reboot refused: alarm";
+    else if (esp_timer_get_time() < 60 * 1000000LL) mqttLastCommand = "reboot refused: just started";
+    else {
+      mqttLastCommand = "reboot accepted";
+      drawMessage("Restarting...", "Asked to over MQTT");
+      restartAt = millis() + 2000;
+    }
+    commandDone = true;
+    Serial.println("MQTT: " + mqttLastCommand);
+  }
   static uint32_t lastSend = 0, seenConnects = 0, seenReading = 0;
   static bool seenSound = false, seenActive = false;
   static AlarmLvl seenLevel = AL_NONE;
+  static bool seenListening = false;
   if (!mqttQueue || mqttState != MQ_CONNECTED) return;
   uint32_t newest = histCount ? hist[histCount - 1].t : 0;
-  bool changed = mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
+  bool listening = mqttListening;
+  bool changed = commandDone || listening != seenListening || mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
                  alarmActive != seenActive || newest != seenReading;
   if (!changed && !elapsed(lastSend, MQTT_INTERVAL_MS)) return;
   if (uxQueueSpacesAvailable(mqttQueue) == 0) return;     // still sending the last one
@@ -1993,6 +2113,7 @@ void mqttLoop() {
   if (!msg) return;
   if (xQueueSend(mqttQueue, &msg, 0) != pdTRUE) { free(msg); return; }
   lastSend = millis();
+  commandDone = false; seenListening = listening;
   seenConnects = conn; seenSound = cfg.sound; seenLevel = alarmLevel; seenActive = alarmActive; seenReading = newest;
 }
 
@@ -2131,6 +2252,7 @@ void sendPage(const String& msg = "") {
   h += ">Send status to an MQTT broker</div>";
   h += "<div class=row><div style='flex:3'><label>Broker address</label><input name=mqhost placeholder='192.168.88.10' value=\"" + htmlEsc(cfg.mqHost) + "\"></div>";
   h += "<div><label>Port</label><input name=mqport type=number min=1 max=65535 value=" + String(cfg.mqPort) + "></div></div>";
+  h += "<div class=note>For a broker behind a Cloudflare Tunnel, enter an address like <i>wss://mqtt.example.com</i>. The port is then ignored.</div>";
   h += "<div class=row><div><label>User name</label><input name=mquser autocomplete=off value=\"" + htmlEsc(cfg.mqUser) + "\"></div>";
   h += "<div><label>Password</label><input name=mqpass type=password autocomplete=new-password placeholder='";
   h += cfg.mqPass.length() ? "saved - leave blank to keep" : "none";
@@ -2143,7 +2265,11 @@ void sendPage(const String& msg = "") {
   h += "<div class=chk><input type=checkbox name=mqvpn";
   h += cfg.mqVpn ? " checked" : "";
   h += ">Send only through the WireGuard VPN</div>";
-  h += "<div class=note>MQTT isn't encrypted by itself. Use a broker on your home network, or send it through the VPN. "
+  h += "<div class=chk><input type=checkbox name=mqcmd";
+  h += cfg.mqCmd ? " checked" : "";
+  h += ">Allow restart over MQTT</div>";
+  h += "<div class=note>Anyone who can log in to the broker could then restart this monitor. Needs a user name and password.</div>";
+  h += "<div class=note>MQTT isn't encrypted by itself. Use a broker on your home network, a wss:// address, or the VPN. "
        "Alarm state is always included.</div>";
   h += "<button>Save MQTT settings (restarts)</button></form>";
 
@@ -2248,13 +2374,24 @@ void handleMqtt() {
   long port = server.arg("mqport").toInt();
   bool on = server.hasArg("mqon");
 
-  if (host.startsWith("mqtts://") || host.startsWith("ws")) { sendPage("Nothing saved: only plain MQTT (mqtt://, usually port 1883) is supported."); return; }
-  if (host.startsWith("mqtt://")) host = host.substring(7);
-  while (host.endsWith("/")) host.remove(host.length() - 1);
-  int colon = host.lastIndexOf(':');
-  if (colon > 0) { port = host.substring(colon + 1).toInt(); host = host.substring(0, colon); }
-  if (on && host.isEmpty()) { sendPage("Nothing saved: enter the broker's address."); return; }
-  if (port < 1 || port > 65535) { sendPage("Nothing saved: the broker's port must be 1 to 65535."); return; }
+  MqttOptions o;
+  bool vpn = server.hasArg("mqvpn"), cmd = server.hasArg("mqcmd");
+  if (on || host.length()) {
+    const char* wrong = mqttParseAddress(host.c_str(), port, o);
+    if (wrong) { sendPage(String("Nothing saved: ") + wrong + "."); return; }
+  }
+  bool hasLogin = user.length() && (pass.length() || cfg.mqPass.length());
+  if (o.wss && vpn) { sendPage("Nothing saved: a wss:// address is already encrypted and goes over the internet, so untick the VPN box."); return; }
+  if (o.wss && !hasLogin) { sendPage("Nothing saved: a wss:// broker can be reached from the internet, so it needs a user name and password."); return; }
+  if (cmd && !hasLogin) { sendPage("Nothing saved: allowing restart over MQTT needs a user name and password."); return; }
+  if (o.wss) {                                // kept as a full address, in its shortest form
+    host = "wss://" + String(o.host.c_str());
+    if (o.port != 443) host += ":" + String(o.port);
+    if (o.path != "/mqtt") host += o.path.c_str();
+    if (port < 1 || port > 65535) port = cfg.mqPort;
+  } else if (host.length()) {
+    host = o.host.c_str(); port = o.port;
+  } else if (port < 1 || port > 65535) port = 1883;
   while (topic.startsWith("/")) topic.remove(0, 1);
   while (topic.endsWith("/")) topic.remove(topic.length() - 1);
   if (topic.indexOf('#') >= 0 || topic.indexOf('+') >= 0 || topic.length() > 100) {
@@ -2265,8 +2402,9 @@ void handleMqtt() {
   if (user.isEmpty()) cfg.mqPass = "";
   else if (pass.length()) cfg.mqPass = pass;
   cfg.mqUser = user;
-  cfg.mqVpn = server.hasArg("mqvpn");
+  cfg.mqVpn = vpn;
   cfg.mqBg = server.hasArg("mqbg");
+  cfg.mqCmd = cmd;
   saveSettings();
   sendRestarting();
 }

@@ -17,7 +17,7 @@ rely on it to wake them for a low. Treat every change with that in mind.
 |---|---|
 | `NightscoutMonitor/NightscoutMonitor.ino` | Empty on purpose; the Arduino IDE needs it to open the sketch |
 | `NightscoutMonitor/NightscoutMonitor_main.cpp` | All of the code |
-| `NightscoutMonitor/mqtt.h` | Send-only MQTT client (no Arduino code in it, so it can be tested on a PC against mosquitto) |
+| `NightscoutMonitor/mqtt.h` | MQTT client, plain or over a secure WebSocket (no Arduino code in it, so it can be tested on a PC against mosquitto) |
 | `NightscoutMonitor/config.h` | Pins, timings, defaults, compile-time switches |
 | `TFT_eSPI_User_Setup/User_Setup.h` | Screen setup the user copies into the TFT_eSPI library |
 | `README.md` | Install and use instructions for the user |
@@ -91,9 +91,12 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   turns the sound off or on. It must always show when the sound is off. A tap
   during an alarm snoozes, wherever it lands; it never turns the sound off.
 - **MQTT** (from 1.0.7): all network work stays in `mqttTask`; `loop()` only
-  builds the message. Send-only: don't subscribe or add remote commands
-  without the user asking. With "only through the VPN" ticked it must never
-  fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
+  builds the message. The only remote command is `reboot` on `<topic>/command` (off
+  by default, needs a login, never obeyed if retained or during an alarm).
+  Don't add others without the user asking. With "only through the VPN" ticked it must never
+  fall back to plain Wi-Fi. WSS
+  checks the certificate, and gives its memory back if Nightscout is short of
+  it. Don't rename the JSON fields listed in `MQTT.md`.
 - **Night mode**: dims between the configured hours; a tap wakes it for
   `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
 
