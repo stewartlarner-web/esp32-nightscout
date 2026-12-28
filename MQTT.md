@@ -1,8 +1,9 @@
 # MQTT status messages
 
 The monitor can send its status to an MQTT broker such as Mosquitto or the one
-in Home Assistant. If you allow it, it also accepts one command: restart.
-Nothing on the broker can mute it, change a setting or snooze an alarm.
+in Home Assistant. If you allow it, you can also restart it, change its
+settings and update its firmware through the broker, so you don't need a VPN
+to look after it. All of that is off to begin with.
 
 ## Set-up
 1. Open the settings page and find **MQTT status messages**.
@@ -79,18 +80,59 @@ starting. The monitor can't sound alarms while it restarts. Snoozes are
 forgotten, so if glucose is still low or high, the alarm starts again as soon
 as the monitor has fetched a reading. If the sound was off, it stays off.
 
-**Who can send it:** anyone who can log in to the broker, unless you limit
+## Settings and firmware over MQTT
+This lets the web page change every setting and install new firmware through
+the broker. A broker login isn't enough: each monitor makes a random key of
+its own, and everything is encrypted with it.
+
+**To turn it on:**
+1. Set a settings page password, and a user name and password for MQTT.
+2. Under **Remote control over MQTT**, press **Turn on and show the key**.
+3. Copy the key into the web page. It's shown once. If you lose it, make a new one.
+
+Treat the key like a password: whoever has it, and a login to the broker, can
+change anything, including turning the alarm sound off. When the sound is
+changed this way, the monitor's screen says so.
+
+**If a change cuts the monitor off:** after a Wi-Fi, broker or VPN change it
+restarts and has 5 minutes to reach the broker again. If it can't, it goes
+back to the old settings by itself. If it can't join a new Wi-Fi network, it
+goes back within about a minute.
+
+**New firmware** arrives while the monitor carries on as normal. It's installed
+only if the whole file arrived undamaged, and the monitor waits for any alarm
+to stop or be snoozed before it restarts. If the new version can't join Wi-Fi, or can't reach the
+broker or Nightscout when the old one could, it goes back to the old version
+after 10 minutes. It also goes back if it crashes or loses power before it has
+proved itself, which takes at least a minute.
+
+`last_command` in the state message says when something was undone.
+
+**What this can't fix:** if the broker, the tunnel or the monitor's internet
+is down, nothing gets through. MQTT itself can't be turned off this way, and a
+monitor needs 1.0.12 installed by USB or the settings page first. Keep the VPN
+until you've seen a remote update work on your own monitor.
+
+For the message format, see `MQTT-REMOTE.md`.
+
+## Limiting who can send
+**Who can send `reboot`:** anyone who can log in to the broker, unless you limit
 them. To let only the web page's login send commands, save this as
 `/etc/mosquitto/acl` and add `acl_file /etc/mosquitto/acl` to the Mosquitto settings:
 ```
 user monitor
 topic write nightscout-monitor/+/state
 topic write nightscout-monitor/+/status
+topic write nightscout-monitor/+/remote/reply
 topic read nightscout-monitor/+/command
+topic read nightscout-monitor/+/remote
+topic read nightscout-monitor/+/remote/data
 
 user webpage
 topic read nightscout-monitor/#
 topic write nightscout-monitor/+/command
+topic write nightscout-monitor/+/remote
+topic write nightscout-monitor/+/remote/data
 ```
 
 ## The MQ icon
@@ -106,6 +148,7 @@ The settings page shows the exact topic. The automatic one looks like
 | `.../status` | `online` or `offline`. The broker sets `offline` within about a minute if the monitor loses power or Wi-Fi |
 | `.../state` | The JSON below, every minute, and straight away when the sound, an alarm or the reading changes |
 | `.../command` | Send `reboot` here, if you've allowed it (see above) |
+| `.../remote`, `.../remote/reply`, `.../remote/data` | Settings and firmware, encrypted requests (see `MQTT-REMOTE.md`) |
 
 The broker keeps the last message on `status` and `state`. If `status` is `offline`,
 the `state` message is old.
@@ -121,8 +164,8 @@ To watch it: `mosquitto_sub -h BROKER -u USER -P PASSWORD -t 'nightscout-monitor
 | `started_at` | When it started (Unix time) |
 | `last_restart` | `power on`, `restart`, `crash`, `watchdog`, `low voltage` or `other` |
 | `version`, `board` | Firmware version and board |
-| `commands` | What `.../command` accepts now: `["reboot"]`, or empty if it isn't allowed |
-| `last_command` | What came of the last command, such as `reboot accepted` or `reboot refused: just started` |
+| `commands` | What can be done over MQTT now: any of `reboot`, `settings` and `update`, or empty |
+| `last_command` | What came of the last command, such as `reboot accepted`, `settings changed` or `update to 1.0.13 undone: it didn't work properly` |
 | `alarm` | `none`, `URGENT LOW`, `LOW`, `HIGH`, `URGENT HIGH` or `NO DATA` |
 | `alarm_snoozed`, `snooze_left_s` | Whether that alarm is snoozed, and for how much longer |
 | `alarm_count`, `last_alarm`, `last_alarm_time` | Alarms since it started, and which was the latest and when. The same alarm coming back after a snooze isn't counted again |

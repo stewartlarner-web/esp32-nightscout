@@ -20,6 +20,7 @@
 #include <SPI.h>
 #include "config.h"
 #include "mqtt.h"
+#include "mqtt_remote.h"
 #if BOARD_WAVESHARE_S3
   #include <Wire.h>
   #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -41,6 +42,7 @@
 #include "lwip/netif.h"
 #include "esp_tls.h"
 #include "esp_crt_bundle.h"
+#include "esp_ota_ops.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/version.h"
 #if ENABLE_WIREGUARD
@@ -110,6 +112,7 @@ struct Settings {
   bool   mqVpn;                              // send only through the WireGuard tunnel
   bool   mqBg;                               // include glucose readings
   bool   mqCmd;                              // allow the restart command
+  String mqKey;                              // remote control key, blank = not allowed
 } cfg;
 
 WebServer server(80);
@@ -130,6 +133,8 @@ String wgStatusText();
 String mqttStatusText();
 bool mqttConnected();
 String mqttBase();
+void trialClear();
+void restartNow();
 
 // ---- Readings ---------------------------------------------------------------
 enum Dir : uint8_t { D_NONE, D_DOUBLEUP, D_UP, D_45UP, D_FLAT, D_45DOWN, D_DOWN, D_DOUBLEDOWN };
@@ -424,6 +429,61 @@ void soundUpdate() {
 // ---------------------------------------------------------------------------
 //  Settings storage
 // ---------------------------------------------------------------------------
+// The settings that decide whether this monitor can be reached. They're kept
+// together so a remote change that cuts it off can be undone (see "Trying out
+// new connection settings").
+void getConnection(Preferences& p, Settings& c) {
+  c.wgOn      = p.getBool("wgon", false);
+  c.wgPriv    = p.getString("wgpriv", "");
+  c.wgAddr    = p.getString("wgaddr", "10.99.0.2");
+  c.wgGw      = p.getString("wggw", "10.99.0.1");
+  c.wgPeerPub = p.getString("wgpub", "");
+  c.wgHost    = p.getString("wghost", "");
+  c.wgPort    = p.getInt("wgport", 13231);
+  c.mqOn      = p.getBool("mqon", false);
+  c.mqHost    = p.getString("mqhost", "");
+  c.mqPort    = p.getInt("mqport", 1883);
+  c.mqUser    = p.getString("mquser", "");
+  c.mqPass    = p.getString("mqpass", "");
+  c.mqTopic   = p.getString("mqtopic", "");
+  c.mqVpn     = p.getBool("mqvpn", false);
+  c.mqBg      = p.getBool("mqbg", true);
+  c.mqCmd     = p.getBool("mqcmd", false);
+}
+
+void putConnection(Preferences& p, const Settings& c) {
+  p.putBool("wgon", c.wgOn);
+  p.putString("wgpriv", c.wgPriv);
+  p.putString("wgaddr", c.wgAddr);
+  p.putString("wggw", c.wgGw);
+  p.putString("wgpub", c.wgPeerPub);
+  p.putString("wghost", c.wgHost);
+  p.putInt("wgport", c.wgPort);
+  p.putBool("mqon", c.mqOn);
+  p.putString("mqhost", c.mqHost);
+  p.putInt("mqport", c.mqPort);
+  p.putString("mquser", c.mqUser);
+  p.putString("mqpass", c.mqPass);
+  p.putString("mqtopic", c.mqTopic);
+  p.putBool("mqvpn", c.mqVpn);
+  p.putBool("mqbg", c.mqBg);
+  p.putBool("mqcmd", c.mqCmd);
+}
+
+void copyConnection(Settings& to, const Settings& c) {
+  to.wgOn = c.wgOn; to.wgPriv = c.wgPriv; to.wgAddr = c.wgAddr; to.wgGw = c.wgGw;
+  to.wgPeerPub = c.wgPeerPub; to.wgHost = c.wgHost; to.wgPort = c.wgPort;
+  to.mqOn = c.mqOn; to.mqHost = c.mqHost; to.mqPort = c.mqPort; to.mqUser = c.mqUser;
+  to.mqPass = c.mqPass; to.mqTopic = c.mqTopic; to.mqVpn = c.mqVpn; to.mqBg = c.mqBg; to.mqCmd = c.mqCmd;
+}
+
+bool sameConnection(const Settings& a, const Settings& b) {
+  return a.wgOn == b.wgOn && a.wgPriv == b.wgPriv && a.wgAddr == b.wgAddr && a.wgGw == b.wgGw &&
+         a.wgPeerPub == b.wgPeerPub && a.wgHost == b.wgHost && a.wgPort == b.wgPort &&
+         a.mqOn == b.mqOn && a.mqHost == b.mqHost && a.mqPort == b.mqPort && a.mqUser == b.mqUser &&
+         a.mqPass == b.mqPass && a.mqTopic == b.mqTopic && a.mqVpn == b.mqVpn && a.mqBg == b.mqBg && a.mqCmd == b.mqCmd;
+}
+
 void loadSettings() {
   prefs.begin("ns", true);
   cfg.url        = prefs.getString("url", "");
@@ -445,22 +505,8 @@ void loadSettings() {
   cfg.invert     = prefs.getBool("invert", false);
 #endif
   cfg.webPass    = prefs.getString("webpass", "");
-  cfg.wgOn       = prefs.getBool("wgon", false);
-  cfg.wgPriv     = prefs.getString("wgpriv", "");
-  cfg.wgAddr     = prefs.getString("wgaddr", "10.99.0.2");
-  cfg.wgGw       = prefs.getString("wggw", "10.99.0.1");
-  cfg.wgPeerPub  = prefs.getString("wgpub", "");
-  cfg.wgHost     = prefs.getString("wghost", "");
-  cfg.wgPort     = prefs.getInt("wgport", 13231);
-  cfg.mqOn       = prefs.getBool("mqon", false);
-  cfg.mqHost     = prefs.getString("mqhost", "");
-  cfg.mqPort     = prefs.getInt("mqport", 1883);
-  cfg.mqUser     = prefs.getString("mquser", "");
-  cfg.mqPass     = prefs.getString("mqpass", "");
-  cfg.mqTopic    = prefs.getString("mqtopic", "");
-  cfg.mqVpn      = prefs.getBool("mqvpn", false);
-  cfg.mqBg       = prefs.getBool("mqbg", true);
-  cfg.mqCmd      = prefs.getBool("mqcmd", false);
+  getConnection(prefs, cfg);
+  cfg.mqKey      = prefs.getString("mqkey", "");
   prefs.end();
 }
 
@@ -481,22 +527,8 @@ void saveSettings() {
   prefs.putBool("flip", cfg.flip);
   prefs.putBool("invert", cfg.invert);
   prefs.putString("webpass", cfg.webPass);
-  prefs.putBool("wgon", cfg.wgOn);
-  prefs.putString("wgpriv", cfg.wgPriv);
-  prefs.putString("wgaddr", cfg.wgAddr);
-  prefs.putString("wggw", cfg.wgGw);
-  prefs.putString("wgpub", cfg.wgPeerPub);
-  prefs.putString("wghost", cfg.wgHost);
-  prefs.putInt("wgport", cfg.wgPort);
-  prefs.putBool("mqon", cfg.mqOn);
-  prefs.putString("mqhost", cfg.mqHost);
-  prefs.putInt("mqport", cfg.mqPort);
-  prefs.putString("mquser", cfg.mqUser);
-  prefs.putString("mqpass", cfg.mqPass);
-  prefs.putString("mqtopic", cfg.mqTopic);
-  prefs.putBool("mqvpn", cfg.mqVpn);
-  prefs.putBool("mqbg", cfg.mqBg);
-  prefs.putBool("mqcmd", cfg.mqCmd);
+  putConnection(prefs, cfg);
+  prefs.putString("mqkey", cfg.mqKey);
   prefs.end();
 }
 
@@ -557,7 +589,7 @@ void readParams() {
   lastPollMs = 0;
 }
 
-void onSaveParams() { readParams(); }
+void onSaveParams() { trialClear(); readParams(); }
 
 void drawPortalScreen(WiFiManager*) {
   setBacklight(255);
@@ -1618,6 +1650,22 @@ void handleTouch() {
   }
 }
 
+// ---- MQTT state, shared with the sections below ----
+volatile MqttState mqttState = MQ_OFF;
+volatile uint32_t  mqttConnects = 0;      // goes up on each new connection
+bool               mqttViaVpn = false;    // these three are fixed at start-up
+bool               mqttWss = false;
+String             mqttWhere;             // "host:port"
+volatile int       mqttHttpCode = 0;      // the web server's answer when WSS was refused
+volatile bool      mqttListening = false; // the broker accepted our request for commands
+volatile bool      mqttRemoteOn = false;  // ... and for remote control
+volatile bool      mqttRebootAsked = false;
+String             mqttLastCommand;       // what came of the last command
+bool               mqttCommandDone = false;   // it's new: send the state straight away
+QueueHandle_t      mqttQueue = nullptr;   // one waiting message (char*, freed by the task)
+
+extern bool fwOnTrial;
+
 // ---------------------------------------------------------------------------
 //  WireGuard remote access
 //  The tunnel is only used to reach this monitor from your router's side.
@@ -1628,8 +1676,8 @@ void handleTouch() {
 WireGuard wg;
 #endif
 
-bool wgConfigured() {
-  return cfg.wgPriv.length() >= 40 && cfg.wgPeerPub.length() >= 40 && cfg.wgHost.length() && cfg.wgPort > 0;
+bool wgConfigured(const Settings& c) {
+  return c.wgPriv.length() >= 40 && c.wgPeerPub.length() >= 40 && c.wgHost.length() && c.wgPort > 0;
 }
 
 // The WireGuard library makes the tunnel the default route; put it back on
@@ -1644,7 +1692,7 @@ void useWifiForInternet() {
 void wgStart() {
 #if ENABLE_WIREGUARD
   if (wgUp || !cfg.wgOn) return;
-  if (!wgConfigured()) { wgStatus = "not fully set up"; return; }
+  if (!wgConfigured(cfg)) { wgStatus = "not fully set up"; return; }
   if (WiFi.status() != WL_CONNECTED || !timeValid()) return;   // WireGuard needs the correct time
   if (wgLastTry && !elapsed(wgLastTry, 60000)) return;
   wgLastTry = millis();
@@ -1696,10 +1744,10 @@ void wgLoop() {
   if (elapsed(wgLastDns, 30UL * 60000UL)) {
     wgLastDns = millis();
     IPAddress nowIp;
-    if (WiFi.hostByName(cfg.wgHost.c_str(), nowIp) == 1 && !(nowIp == wgEndpointIp) && !alarmActive) {
+    if (WiFi.hostByName(cfg.wgHost.c_str(), nowIp) == 1 && !(nowIp == wgEndpointIp) && !alarmActive && !fwOnTrial && !restartAt) {
       Serial.println("VPN router address changed - restarting");
       delay(200);
-      ESP.restart();
+      restartNow();
     }
   }
 #endif
@@ -1758,23 +1806,161 @@ void parseWgConfig(const String& txt) {
 }
 
 // ---------------------------------------------------------------------------
+//  Trying out new firmware and new connection settings
+//  Both can cut a monitor off when nobody is near it, so both are undone if
+//  they don't work. What's needed for that is kept in "nsback" in flash.
+// ---------------------------------------------------------------------------
+bool     fwOnTrial = false;          // new firmware, not yet known to work
+bool     fwNeedsMqtt = false, fwNeedsReadings = false;   // worked before the update, so must work now
+bool     trialOn = false;            // new connection settings, not yet known to work
+bool     trialWifi = false;          // ... and they're for a different Wi-Fi network
+Settings nextCfg;                    // connection settings to change to at the restart
+String   nextSsid, nextWifiPass;     // blank = same Wi-Fi
+bool     haveNext = false;
+
+// Tells the esp32 core not to accept new firmware just because it started.
+// Until fwKeep() is called, any restart goes back to the version before.
+extern "C" bool verifyRollbackLater() { return true; }
+
+void fwKeep() {
+  if (!fwOnTrial) return;
+  fwOnTrial = false;
+  esp_ota_mark_app_valid_cancel_rollback();
+  Preferences p;
+  p.begin("nsback", false);
+  p.remove("fwtry");
+  p.end();
+  Serial.println("Firmware " FW_VERSION " works - keeping it");
+}
+
+// Called once new firmware is in place, before restarting into it
+void fwInstalled(const String& version) {
+  Preferences p;
+  p.begin("nsback", false);
+  p.putString("fwtry", version.length() ? version : String("the new version"));
+  p.putBool("fwmqtt", mqttConnected());
+  p.putBool("fwns", lastHttpCode == 200);
+  p.end();
+}
+
+void trialClear() {
+  if (!trialOn) return;
+  trialOn = false;
+  Preferences p;
+  p.begin("nsback", false);
+  p.putBool("trial", false);
+  p.end();
+}
+
+void saveNote(const String& note) {
+  Preferences p;
+  p.begin("nsback", false);
+  p.putString("note", note);
+  p.end();
+}
+
+void saveWifi(const String& ssid, const String& pass) {     // for the next start; doesn't connect
+  WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr, 0, nullptr, false);
+  delay(100);
+}
+
+String savedSsid() {                          // the network it's set to, even if not connected just now
+  wifi_config_t c;
+  if (esp_wifi_get_config(WIFI_IF_STA, &c) != ESP_OK) return WiFi.SSID();
+  char s[33];
+  memcpy(s, c.sta.ssid, 32); s[32] = 0;
+  return s;
+}
+
+// The way to restart on purpose. A plain ESP.restart() would undo new firmware.
+void restartNow() {
+  fwKeep();
+  if (haveNext) {
+    if (!trialOn) {                           // keep the settings that are known to work
+      Preferences p;
+      p.begin("nsback", false);
+      putConnection(p, cfg);
+      p.putString("ssid", savedSsid());
+      p.putString("psk", WiFi.psk());
+      p.putBool("wifi", nextSsid.length() > 0);
+      p.putBool("trial", true);               // last, so a power cut can't leave half a copy in use
+      p.end();
+    }
+    copyConnection(cfg, nextCfg);
+    saveSettings();
+    if (nextSsid.length()) saveWifi(nextSsid, nextWifiPass);
+  }
+  ESP.restart();
+}
+
+void trialUndo() {
+  Preferences p;
+  p.begin("nsback", true);
+  getConnection(p, cfg);
+  String ssid = p.getString("ssid", ""), psk = p.getString("psk", "");
+  p.end();
+  saveSettings();
+  if (trialWifi && ssid.length()) saveWifi(ssid, psk);
+  trialClear();
+  saveNote(trialWifi && WiFi.status() != WL_CONNECTED ? "settings undone: couldn't join the new Wi-Fi"
+                                                      : "settings undone: couldn't reach the broker with them");
+  Serial.println("New connection settings didn't work - going back to the old ones");
+  restartNow();
+}
+
+// Early in setup()
+void trialBegin() {
+  esp_ota_img_states_t st;
+  const esp_partition_t* here = esp_ota_get_running_partition();
+  fwOnTrial = here && esp_ota_get_state_partition(here, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+
+  Preferences p;
+  p.begin("nsback", false);
+  fwNeedsMqtt = p.getBool("fwmqtt", false);
+  fwNeedsReadings = p.getBool("fwns", false);
+  if (p.isKey("note")) { mqttLastCommand = p.getString("note"); p.remove("note"); }
+  if (p.isKey("fwtry") && !fwOnTrial) {       // tried, never accepted: this is the old version again
+    if (p.getString("fwtry") != FW_VERSION) mqttLastCommand = "update to " + p.getString("fwtry") + " undone: it didn't work properly";
+    p.remove("fwtry");
+  }
+  trialOn = p.getBool("trial", false);
+  trialWifi = trialOn && p.getBool("wifi", false);
+  p.end();
+}
+
+void trialLoop() {
+  if (restartAt) return;
+  static uint32_t upSince = 0;                // connected without a break since
+  bool up = mqttRemoteOn;
+  if (!up) upSince = 0;
+  else if (!upSince) upSince = max((uint32_t)1, (uint32_t)millis());
+  if (trialOn) {
+    if (upSince && elapsed(upSince, 10000)) {
+      trialClear();
+      mqttLastCommand = "settings changed";
+      mqttCommandDone = true;
+    } else if (!upSince && millis() > SETTINGS_TRIAL_MS) trialUndo();
+  }
+  if (fwOnTrial && millis() > 60000) {
+    bool good = WiFi.status() == WL_CONNECTED && (!fwNeedsMqtt || mqttConnected()) &&
+                (!fwNeedsReadings || (everPolled && lastHttpCode == 200));
+    if (good) fwKeep();
+    else if (millis() > FIRMWARE_TRIAL_MS) {
+      Serial.println("New firmware didn't work - going back to the old version");
+      esp_ota_mark_app_invalid_rollback_and_reboot();
+      fwKeep();                               // only gets here if there's nothing to go back to
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 //  MQTT status messages
 //  <topic>/status  "online", or "offline" (sent by the broker if we vanish)
 //  <topic>/state   everything else, as JSON
 //  <topic>/command listened to only if allowed in settings; "reboot" restarts
+//  <topic>/remote  settings and firmware, only with this monitor's own key
 //  loop() only builds the message; mqttTask does all the network work.
 // ---------------------------------------------------------------------------
-volatile MqttState mqttState = MQ_OFF;
-volatile uint32_t  mqttConnects = 0;      // goes up on each new connection
-bool               mqttViaVpn = false;    // these three are fixed at start-up
-bool               mqttWss = false;
-String             mqttWhere;             // "host:port"
-volatile int       mqttHttpCode = 0;      // the web server's answer when WSS was refused
-volatile bool      mqttListening = false; // the broker accepted our request for commands
-volatile bool      mqttRebootAsked = false;
-String             mqttLastCommand;       // what came of the last command
-QueueHandle_t      mqttQueue = nullptr;   // one waiting message (char*, freed by the task)
-
 // Blank = a name of its own for each monitor, so several can share a broker.
 String mqttBase() {
   if (cfg.mqTopic.length()) return cfg.mqTopic;
@@ -1878,19 +2064,101 @@ public:
   }
 };
 
+// ---- Remote control, in the MQTT task (format and encryption: mqtt_remote.h) ----
+struct RemoteAsk { char* json; uint32_t at; };
+QueueHandle_t     remoteAsks = nullptr;       // one request for loop()
+QueueHandle_t     remoteAnswers = nullptr;    // and its answer (char*, freed by the task)
+bool              remoteWaiting = false;      // asked, not answered yet (task only)
+char              remoteKey[40] = "";         // copy of cfg.mqKey for the task
+volatile uint32_t remoteKeyVersion = 0;
+portMUX_TYPE      remoteMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool     remoteUpdating = false;     // firmware is arriving over MQTT
+volatile bool     remoteInstalled = false;    // it's in place: restart when no alarm is sounding
+volatile bool     webUpdating = false;        // firmware is arriving through the settings page
+
+void remoteKeyChanged() {
+  portENTER_CRITICAL(&remoteMux);
+  strlcpy(remoteKey, cfg.mqKey.c_str(), sizeof(remoteKey));
+  portEXIT_CRITICAL(&remoteMux);
+  remoteKeyVersion = remoteKeyVersion + 1;
+}
+
+const char* boardName() { return BOARD_WAVESHARE_S3 ? "ESP32-S3-Touch-LCD-2.8" : "ESP32-32E"; }
+
+class MonitorRemoteHost : public RemoteHost {
+  bool first = true;
+  String version;
+public:
+  void random(void* out, size_t len) override { esp_fill_random(out, len); }
+
+  bool ask(const std::string& json) override {
+    if (remoteWaiting) return false;
+    RemoteAsk a = { strdup(json.c_str()), millis() };
+    if (!a.json) return false;
+    if (xQueueSend(remoteAsks, &a, 0) != pdTRUE) { free(a.json); return false; }
+    remoteWaiting = true;
+    return true;
+  }
+
+  const char* updateBegin(uint32_t size, const char* v, const char* board) override {
+    if (strcmp(board, boardName())) return "that firmware is for a different board";
+    if (fwOnTrial) return "the last update is still being checked, try again in a few minutes";
+    if (remoteInstalled || restartAt) return "about to restart, try again in a minute";
+    if (webUpdating || Update.isRunning()) return "an update from the settings page is running";
+    if (!Update.begin(size)) return updateProblem();
+    version = v; version = version.substring(0, 20);
+    first = true;
+    remoteUpdating = true;
+    return NULL;
+  }
+  const char* updateWrite(const uint8_t* d, size_t len) override {
+    // byte 0 marks an ESP32 app; 12-13 name the chip it was built for
+    if (first && (len < 14 || d[0] != 0xE9)) return "that isn't a firmware file";
+    if (first && (d[12] | (d[13] << 8)) != CONFIG_IDF_FIRMWARE_CHIP_ID) return "that firmware is for a different board";
+    first = false;
+    return Update.write((uint8_t*)d, len) == len ? NULL : updateProblem();
+  }
+  const char* updateInstall() override {
+    if (!Update.end()) return updateProblem();
+    fwInstalled(version);
+    remoteUpdating = false;
+    remoteInstalled = true;
+    return NULL;
+  }
+  void updateAbort() override {
+    if (Update.isRunning()) Update.abort();
+    remoteUpdating = false;
+  }
+private:
+  char problem[80];
+  const char* updateProblem() {
+    snprintf(problem, sizeof(problem), "couldn't save the firmware: %s", Update.errorString());
+    return problem;
+  }
+};
+MonitorRemoteHost remoteHost;
+RemoteControl     remote(remoteHost);
+std::string       remoteTopic, remoteDataTopic;
+
 // Runs in the MQTT task; loop() decides whether to obey. A retained command
 // would come back after every restart, so those are never obeyed.
-void mqttCommand(const std::string&, const std::string& msg, bool retained) {
-  if (!retained && msg == "reboot") mqttRebootAsked = true;
+void mqttCommand(const std::string& topic, const std::string& msg, bool retained) {
+  if (retained) return;
+  if (topic == remoteDataTopic) remote.data(msg, millis());
+  else if (topic == remoteTopic) remote.request(msg, millis());
+  else if (msg == "reboot") mqttRebootAsked = true;
 }
 
 // opt never changes once this is running (saving MQTT or VPN settings restarts the monitor)
 void mqttTask(void* arg) {
   MqttOptions opt = *(MqttOptions*)arg;
   delete (MqttOptions*)arg;
-  const std::string stateTopic = std::string(mqttBase().c_str()) + "/state";
-  const std::string commandTopic = std::string(mqttBase().c_str()) + "/command";
+  const std::string base = mqttBase().c_str();
+  const std::string stateTopic = base + "/state", commandTopic = base + "/command", replyTopic = base + "/remote/reply";
   const bool commands = cfg.mqCmd;
+  remoteTopic = base + "/remote";
+  remoteDataTopic = base + "/remote/data";
+  uint32_t keyVersion = remoteKeyVersion - 1;
   MqttPlainStream plain;
   MqttTlsStream secure;
   MqttLink link(opt.wss ? (MqttStream&)secure : (MqttStream&)plain);
@@ -1899,7 +2167,18 @@ void mqttTask(void* arg) {
   uint32_t lastTry = 0, retryMs = 0;
   for (;;) {
     char* msg = nullptr;
-    xQueueReceive(mqttQueue, &msg, pdMS_TO_TICKS(200));
+    bool lively = link.up() && remote.busy();       // then wait for the broker instead, below
+    xQueueReceive(mqttQueue, &msg, lively ? 1 : pdMS_TO_TICKS(200));
+
+    if (keyVersion != remoteKeyVersion) {           // connect again, to listen or stop listening
+      char key[sizeof(remoteKey)];
+      portENTER_CRITICAL(&remoteMux);
+      keyVersion = remoteKeyVersion;
+      memcpy(key, remoteKey, sizeof(key));
+      portEXIT_CRITICAL(&remoteMux);
+      remote.setup(base, key);
+      if (link.up()) { link.close(); lastTry = millis(); retryMs = 0; }
+    }
 
     MqttState gate = mqttGate();
     if (gate != MQ_CONNECTING) {
@@ -1907,7 +2186,7 @@ void mqttTask(void* arg) {
       mqttState = gate;
       retryMs = 0;
     } else if (link.up()) {
-      if (!link.loop(millis())) mqttState = MQ_LOST;
+      if (!link.loop(millis(), lively ? 100 : 0)) mqttState = MQ_LOST;
       // Readings come first: give the memory back if there's too little left
       // for Nightscout. Dips while it's being checked are normal, so skip those.
       bool low = opt.wss && !job.running && (ESP.getFreeHeap() < WSS_KEEP_HEAP || ESP.getMaxAllocHeap() < 20000);
@@ -1926,7 +2205,8 @@ void mqttTask(void* arg) {
       MqttState r = link.connect(opt, []() -> uint32_t { return millis(); });
       mqttHttpCode = link.httpCode;
       if (r == MQ_CONNECTED && !link.publish(opt.willTopic, "online", true)) r = MQ_LOST;
-      if (r == MQ_CONNECTED && commands && !link.subscribe(commandTopic)) r = MQ_LOST;
+      if (r == MQ_CONNECTED && commands && !link.subscribe(commandTopic, 1)) r = MQ_LOST;
+      if (r == MQ_CONNECTED && remote.on() && !(link.subscribe(remoteTopic, 2) && link.subscribe(remoteDataTopic, 3))) r = MQ_LOST;
       lastTry = millis();
       retryMs = r == MQ_CONNECTED ? 5000 : min((uint32_t)60000, retryMs + 10000);
       mqttState = r;
@@ -1934,7 +2214,18 @@ void mqttTask(void* arg) {
       Serial.printf("MQTT: %s\n", r == MQ_CONNECTED ? "connected" : "not connected");
     }
 
-    mqttListening = link.subscribed();
+    char* answer = nullptr;
+    if (xQueueReceive(remoteAnswers, &answer, 0) == pdTRUE) {
+      remoteWaiting = false;
+      if (answer) { remote.answer(answer); free(answer); }
+    }
+    remote.loop(millis());
+    std::string reply;
+    while (link.up() && remote.nextReply(reply))
+      if (!link.publish(replyTopic, reply, false)) mqttState = MQ_LOST;
+
+    mqttListening = link.subscribed(1);
+    mqttRemoteOn = link.subscribed(2) && link.subscribed(3);
 
     if (msg) {
       if (link.up() && !link.publish(stateTopic, msg, true)) mqttState = MQ_LOST;
@@ -1962,8 +2253,11 @@ void mqttStart() {
   o->willTopic = std::string(base.c_str()) + "/status";
   o->willMessage = "offline";
   mqttState = MQ_CONNECTING;
+  remoteKeyChanged();
   mqttQueue = xQueueCreate(1, sizeof(char*));
-  if (!mqttQueue || xTaskCreatePinnedToCore(mqttTask, "mqtt", o->wss ? 10240 : 6144, o, 1, nullptr, 0) != pdPASS) {
+  remoteAsks = xQueueCreate(1, sizeof(RemoteAsk));
+  remoteAnswers = xQueueCreate(1, sizeof(char*));
+  if (!mqttQueue || !remoteAsks || !remoteAnswers || xTaskCreatePinnedToCore(mqttTask, "mqtt", o->wss ? 10240 : 8192, o, 1, nullptr, 0) != pdPASS) {
     Serial.println("MQTT: not enough memory to start");
     delete o;
     mqttState = MQ_NO_MEMORY;
@@ -2003,12 +2297,13 @@ String mqttStateJson() {
   static const char* VIEWS[NUM_SCREENS] = { "now", "24h", "info" };
   JsonDocument j;
   j["version"] = FW_VERSION;
-  j["board"] = BOARD_WAVESHARE_S3 ? "ESP32-S3-Touch-LCD-2.8" : "ESP32-32E";
+  j["board"] = boardName();
   j["uptime_s"] = (uint32_t)(esp_timer_get_time() / 1000000);
   if (timeValid()) j["started_at"] = nowEpoch() - (uint32_t)(esp_timer_get_time() / 1000000);
   j["last_restart"] = resetReasonText();
-  JsonArray commands = j["commands"].to<JsonArray>();   // what <topic>/command will accept
+  JsonArray commands = j["commands"].to<JsonArray>();   // what can be done over MQTT just now
   if (mqttListening) commands.add("reboot");
+  if (mqttRemoteOn) { commands.add("settings"); commands.add("update"); }
   if (mqttLastCommand.length()) j["last_command"] = mqttLastCommand;
   j["muted"] = !cfg.sound;
   if (soundFault) j["sound_fault"] = true;
@@ -2083,7 +2378,6 @@ String mqttStateJson() {
 // Sends the state every MQTT_INTERVAL_MS, and straight away when the sound,
 // an alarm or the reading changes, or after a new connection.
 void mqttLoop() {
-  static bool commandDone = false;
   if (mqttRebootAsked) {
     mqttRebootAsked = false;
     if (restartAt) { /* already on its way */ }
@@ -2096,17 +2390,17 @@ void mqttLoop() {
       drawMessage("Restarting...", "Asked to over MQTT");
       restartAt = millis() + 2000;
     }
-    commandDone = true;
+    mqttCommandDone = true;
     Serial.println("MQTT: " + mqttLastCommand);
   }
   static uint32_t lastSend = 0, seenConnects = 0, seenReading = 0;
   static bool seenSound = false, seenActive = false;
   static AlarmLvl seenLevel = AL_NONE;
-  static bool seenListening = false;
+  static bool seenListening = false, seenRemote = false;
   if (!mqttQueue || mqttState != MQ_CONNECTED) return;
   uint32_t newest = histCount ? hist[histCount - 1].t : 0;
-  bool listening = mqttListening;
-  bool changed = commandDone || listening != seenListening || mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
+  bool listening = mqttListening, remoteOn = mqttRemoteOn;
+  bool changed = mqttCommandDone || listening != seenListening || remoteOn != seenRemote || mqttConnects != seenConnects || cfg.sound != seenSound || alarmLevel != seenLevel ||
                  alarmActive != seenActive || newest != seenReading;
   if (!changed && !elapsed(lastSend, MQTT_INTERVAL_MS)) return;
   if (uxQueueSpacesAvailable(mqttQueue) == 0) return;     // still sending the last one
@@ -2115,7 +2409,7 @@ void mqttLoop() {
   if (!msg) return;
   if (xQueueSend(mqttQueue, &msg, 0) != pdTRUE) { free(msg); return; }
   lastSend = millis();
-  commandDone = false; seenListening = listening;
+  mqttCommandDone = false; seenListening = listening; seenRemote = remoteOn;
   seenConnects = conn; seenSound = cfg.sound; seenLevel = alarmLevel; seenActive = alarmActive; seenReading = newest;
 }
 
@@ -2173,10 +2467,11 @@ button.sec{background:#444}button.dan{background:#a33}.note{color:#888;font-size
 .ok{background:#1d3b2a;padding:10px;border-radius:6px;margin-bottom:10px}
 </style></head><body><h1>Nightscout Monitor</h1>)HTML";
 
-void sendPage(const String& msg = "") {
-  String h; h.reserve(9500);
+void sendPage(const String& msg = "", const String& key = "") {
+  String h; h.reserve(11000);
   h += FPSTR(PAGE_HEAD);
   if (msg.length()) h += "<div class=ok>" + htmlEsc(msg) + "</div>";
+  if (key.length()) h += "<div class=ok>Remote key: <b>" + key + "</b></div>";
   if (cfg.webPass.isEmpty())
     h += "<div class=note style='color:#fa3'><b>No password set.</b> Anyone on your Wi-Fi can change the alarms or "
          "replace the firmware. Set one under <i>Settings page password</i> below.</div>";
@@ -2275,6 +2570,17 @@ void sendPage(const String& msg = "") {
        "Alarm state is always included.</div>";
   h += "<button>Save MQTT settings (restarts)</button></form>";
 
+  h += "<form method=post action=/remote><h2>Remote control over MQTT</h2>";
+  h += "<div class=note>Lets the web page change every setting and update the firmware through the broker, without the VPN. "
+       "Each monitor has its own key, and the broker login isn't enough without it.</div>";
+  h += "<div class=note>Status: ";
+  h += cfg.mqKey.isEmpty() ? "off" : mqttRemoteOn ? "on" : "on, but not connected or not allowed by the broker";
+  h += "</div><button name=action value=new>";
+  h += cfg.mqKey.length() ? "Make a new key (the old one stops working)" : "Turn on and show the key";
+  h += "</button>";
+  if (cfg.mqKey.length()) h += "<button class=sec name=action value=off>Turn off</button>";
+  h += "</form>";
+
   // ---- Security ----
   h += "<form method=post action=/security><h2>Settings page password</h2>";
   h += "<div class=note>";
@@ -2303,39 +2609,47 @@ void sendPage(const String& msg = "") {
   server.send(200, "text/html", h);
 }
 
-void handleSave() {
-  if (!authed()) return;
-  if (server.hasArg("url")) {
-    String u = normaliseUrl(server.arg("url"));
-    if (u != cfg.url) { cfg.url = u; histCount = 0; dataWaitStartMs = millis(); job.running = false; }
-  }
-  String s = server.arg("secret"); s.trim();
-  if (server.hasArg("clearsecret")) cfg.secret = "";
-  else if (s.length()) cfg.secret = s;
-
-  cfg.mmol = server.arg("units") != "mgdl";
-  bgRejected = false;
-  cfg.urgentLow  = parseBg(server.arg("ulow"), cfg.urgentLow);
-  cfg.low        = parseBg(server.arg("low"), cfg.low);
-  cfg.high       = parseBg(server.arg("high"), cfg.high);
-  cfg.urgentHigh = parseBg(server.arg("uhigh"), cfg.urgentHigh);
-  if (cfg.low <= cfg.urgentLow) cfg.low = cfg.urgentLow + 10;
-  if (cfg.high <= cfg.low) cfg.high = cfg.low + 40;
-  if (cfg.urgentHigh <= cfg.high) cfg.urgentHigh = cfg.high + 20;
-  cfg.sound = server.hasArg("sound");
-
-  if (server.hasArg("nstart")) cfg.nightStart = constrain(server.arg("nstart").toInt(), 0, 23);
-  if (server.hasArg("nend"))   cfg.nightEnd   = constrain(server.arg("nend").toInt(), 0, 23);
-  if (server.hasArg("bday"))   cfg.briDay     = constrain(server.arg("bday").toInt(), 10, 255);
-  if (server.hasArg("bnight")) cfg.briNight   = constrain(server.arg("bnight").toInt(), 1, 255);
-  bool flip = server.hasArg("flip");
-  if (flip != cfg.flip) { cfg.flip = flip; tft.setRotation(cfg.flip ? 3 : 1); }
-  bool inv = server.hasArg("invert");
-  if (inv != cfg.invert) { cfg.invert = inv; tft.invertDisplay(cfg.invert); }
-
+// Puts changed everyday settings into use and saves them. Connection settings
+// aren't dealt with here: they need a restart.
+void applySettings(const Settings& n) {
+  bool newUrl = n.url != cfg.url, newFlip = n.flip != cfg.flip, newInvert = n.invert != cfg.invert;
+  cfg = n;
+  if (newUrl) { histCount = 0; dataWaitStartMs = millis(); job.running = false; }
+  if (newFlip) tft.setRotation(cfg.flip ? 3 : 1);
+  if (newInvert) tft.invertDisplay(cfg.invert);
+  if (!cfg.sound) stopSound();
   saveSettings();
   lastPollMs = 0;               // fetch straight away with the new settings
   needRedraw = true;
+}
+
+void handleSave() {
+  if (!authed()) return;
+  Settings n = cfg;
+  if (server.hasArg("url")) n.url = normaliseUrl(server.arg("url"));
+  String s = server.arg("secret"); s.trim();
+  if (server.hasArg("clearsecret")) n.secret = "";
+  else if (s.length()) n.secret = s;
+
+  n.mmol = server.arg("units") != "mgdl";
+  bgRejected = false;
+  n.urgentLow  = parseBg(server.arg("ulow"), cfg.urgentLow);
+  n.low        = parseBg(server.arg("low"), cfg.low);
+  n.high       = parseBg(server.arg("high"), cfg.high);
+  n.urgentHigh = parseBg(server.arg("uhigh"), cfg.urgentHigh);
+  if (n.low <= n.urgentLow) n.low = n.urgentLow + 10;
+  if (n.high <= n.low) n.high = n.low + 40;
+  if (n.urgentHigh <= n.high) n.urgentHigh = n.high + 20;
+  n.sound = server.hasArg("sound");
+
+  if (server.hasArg("nstart")) n.nightStart = constrain(server.arg("nstart").toInt(), 0, 23);
+  if (server.hasArg("nend"))   n.nightEnd   = constrain(server.arg("nend").toInt(), 0, 23);
+  if (server.hasArg("bday"))   n.briDay     = constrain(server.arg("bday").toInt(), 10, 255);
+  if (server.hasArg("bnight")) n.briNight   = constrain(server.arg("bnight").toInt(), 1, 255);
+  n.flip = server.hasArg("flip");
+  n.invert = server.hasArg("invert");
+
+  applySettings(n);
   sendPage(bgRejected ? String("Saved, but an alarm level didn't make sense for ") + unitName() +
                         " and was left as it was. Check the alarm levels."
                       : String("Saved."));
@@ -2367,48 +2681,77 @@ void sendRestarting() {
               "<script>setTimeout(()=>location='/',20000)</script></body>");
 }
 
+// Checks MQTT settings and tidies up the address and topic. Returns what's
+// wrong, or "" when they're fine.
+String checkMqtt(Settings& n) {
+  MqttOptions o;
+  if (n.mqOn || n.mqHost.length()) {
+    const char* wrong = mqttParseAddress(n.mqHost.c_str(), n.mqPort, o);
+    if (wrong) return wrong;
+  }
+  if (n.mqUser.isEmpty()) n.mqPass = "";
+  bool hasLogin = n.mqUser.length() && n.mqPass.length();
+  if (o.wss && n.mqVpn) return "a wss:// address is already encrypted and goes over the internet, so untick the VPN box";
+  if (o.wss && !hasLogin) return "a wss:// broker can be reached from the internet, so it needs a user name and password";
+  if (n.mqCmd && !hasLogin) return "allowing restart over MQTT needs a user name and password";
+  if (n.mqKey.length() && !hasLogin) return "remote control over MQTT needs a user name and password";
+  if (o.wss) {                                // kept as a full address, in its shortest form
+    n.mqHost = "wss://" + String(o.host.c_str());
+    if (o.port != 443) n.mqHost += ":" + String(o.port);
+    if (o.path != "/mqtt") n.mqHost += o.path.c_str();
+  } else if (n.mqHost.length()) {
+    n.mqHost = o.host.c_str(); n.mqPort = o.port;
+  }
+  while (n.mqTopic.startsWith("/")) n.mqTopic.remove(0, 1);
+  while (n.mqTopic.endsWith("/")) n.mqTopic.remove(n.mqTopic.length() - 1);
+  if (n.mqTopic.indexOf('#') >= 0 || n.mqTopic.indexOf('+') >= 0 || n.mqTopic.length() > 100)
+    return "the topic can't contain # or +, and can be up to 100 characters";
+  return "";
+}
+
 void handleMqtt() {
   if (!authed()) return;
-  String host = server.arg("mqhost"); host.trim();
-  String topic = server.arg("mqtopic"); topic.trim();
-  String user = server.arg("mquser"); user.trim();
-  String pass = server.arg("mqpass");
-  long port = server.arg("mqport").toInt();
-  bool on = server.hasArg("mqon");
-
-  MqttOptions o;
-  bool vpn = server.hasArg("mqvpn"), cmd = server.hasArg("mqcmd");
-  if (on || host.length()) {
-    const char* wrong = mqttParseAddress(host.c_str(), port, o);
-    if (wrong) { sendPage(String("Nothing saved: ") + wrong + "."); return; }
-  }
-  bool hasLogin = user.length() && (pass.length() || cfg.mqPass.length());
-  if (o.wss && vpn) { sendPage("Nothing saved: a wss:// address is already encrypted and goes over the internet, so untick the VPN box."); return; }
-  if (o.wss && !hasLogin) { sendPage("Nothing saved: a wss:// broker can be reached from the internet, so it needs a user name and password."); return; }
-  if (cmd && !hasLogin) { sendPage("Nothing saved: allowing restart over MQTT needs a user name and password."); return; }
-  if (o.wss) {                                // kept as a full address, in its shortest form
-    host = "wss://" + String(o.host.c_str());
-    if (o.port != 443) host += ":" + String(o.port);
-    if (o.path != "/mqtt") host += o.path.c_str();
-    if (port < 1 || port > 65535) port = cfg.mqPort;
-  } else if (host.length()) {
-    host = o.host.c_str(); port = o.port;
-  } else if (port < 1 || port > 65535) port = 1883;
-  while (topic.startsWith("/")) topic.remove(0, 1);
-  while (topic.endsWith("/")) topic.remove(topic.length() - 1);
-  if (topic.indexOf('#') >= 0 || topic.indexOf('+') >= 0 || topic.length() > 100) {
-    sendPage("Nothing saved: the topic can't contain # or +, and can be up to 100 characters."); return;
-  }
-
-  cfg.mqOn = on; cfg.mqHost = host; cfg.mqPort = port; cfg.mqTopic = topic;
-  if (user.isEmpty()) cfg.mqPass = "";
-  else if (pass.length()) cfg.mqPass = pass;
-  cfg.mqUser = user;
-  cfg.mqVpn = vpn;
-  cfg.mqBg = server.hasArg("mqbg");
-  cfg.mqCmd = cmd;
+  Settings n = cfg;
+  n.mqOn = server.hasArg("mqon");
+  n.mqHost = server.arg("mqhost"); n.mqHost.trim();
+  n.mqTopic = server.arg("mqtopic"); n.mqTopic.trim();
+  n.mqUser = server.arg("mquser"); n.mqUser.trim();
+  if (server.arg("mqpass").length()) n.mqPass = server.arg("mqpass");
+  n.mqPort = server.arg("mqport").toInt();
+  n.mqVpn = server.hasArg("mqvpn");
+  n.mqBg = server.hasArg("mqbg");
+  n.mqCmd = server.hasArg("mqcmd");
+  String wrong = checkMqtt(n);
+  if (wrong.length()) { sendPage("Nothing saved: " + wrong + "."); return; }
+  if (n.mqPort < 1 || n.mqPort > 65535) n.mqPort = n.mqHost.startsWith("wss://") ? cfg.mqPort : 1883;
+  trialClear();
+  copyConnection(cfg, n);
   saveSettings();
   sendRestarting();
+}
+
+// Turns remote control over MQTT on (with a new key, shown once) or off
+void handleRemote() {
+  if (!authed()) return;
+  if (server.arg("action") == "off") {
+    cfg.mqKey = "";
+    saveSettings();
+    remoteKeyChanged();
+    sendPage("Remote control over MQTT is off.");
+    return;
+  }
+  if (server.arg("action") != "new") { sendPage("Nothing changed."); return; }
+  if (cfg.webPass.isEmpty()) { sendPage("Nothing changed: set a settings page password first."); return; }
+  if (!cfg.mqOn || cfg.mqUser.isEmpty() || cfg.mqPass.isEmpty()) {
+    sendPage("Nothing changed: set up MQTT first, with a user name and password."); return;
+  }
+  static const char* LETTERS = "abcdefghijkmnpqrstuvwxyz23456789";   // 32, no l, o, 0 or 1
+  String key;
+  for (int i = 0; i < 32; i++) key += LETTERS[esp_random() & 31];
+  cfg.mqKey = key;
+  saveSettings();
+  remoteKeyChanged();
+  sendPage("Remote control over MQTT is on. Copy the key now: it isn't shown again.", key);
 }
 
 void handleVpn() {
@@ -2424,13 +2767,21 @@ void handleVpn() {
   String conf = server.arg("wgconf"); conf.trim();
   if (conf.length()) parseWgConfig(conf);
   cfg.wgOn = server.hasArg("wgon");
+  trialClear();
   saveSettings();
   sendRestarting();
+}
+
+void testSound() {                            // plays even when the sound is off
+  bool was = cfg.sound; cfg.sound = true;
+  playPattern(PAT_LOW);
+  cfg.sound = was;
 }
 
 void handleSecurity() {
   if (!authed()) return;
   if (server.hasArg("nopass")) {
+    if (cfg.mqKey.length()) { sendPage("Nothing changed: turn off remote control over MQTT first. It needs a password on this page."); return; }
     cfg.webPass = "";
   } else {
     String a = server.arg("p1"), b = server.arg("p2");
@@ -2450,7 +2801,8 @@ bool otaFirstChunk = false;
 void handleUpdateDone() {
   if (!authed()) return;
   needRedraw = true;
-  if (!otaAllowed) { sendPage("Not allowed."); return; }
+  webUpdating = false;
+  if (!otaAllowed) { sendPage(remoteUpdating || remoteInstalled ? "Not updated: an update over MQTT is already under way." : "Not allowed."); return; }
   if (otaWrongChip) {
     sendPage("Update refused: that file was built for the other kind of board. In Arduino IDE pick "
 #if BOARD_WAVESHARE_S3
@@ -2471,6 +2823,7 @@ void handleUpdateDone() {
               "Firmware updated. Restarting - this page will reload in 25 seconds."
               "<script>setTimeout(()=>location='/',25000)</script></body>");
   needRedraw = false;
+  fwInstalled("");
   drawMessage("Firmware updated", "Restarting...");
   restartAt = millis() + 1500;
 }
@@ -2479,7 +2832,10 @@ void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     otaAllowed = sameOrigin() && (cfg.webPass.isEmpty() || server.authenticate("admin", cfg.webPass.c_str()));
+    if (remoteUpdating || remoteInstalled) otaAllowed = false;
     if (!otaAllowed) return;
+    webUpdating = true;
+    fwKeep();                                 // this version works well enough to be replacing it
     otaWrongChip = false; otaFirstChunk = true;
     stopSound();
     drawMessage("Updating firmware", "Don't unplug...");
@@ -2500,7 +2856,9 @@ void handleUpdateUpload() {
   } else if (up.status == UPLOAD_FILE_END) {
     if (otaAllowed && Update.isRunning()) Update.end(true);
   } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
+    if (webUpdating) Update.abort();
+    webUpdating = false;
+    needRedraw = true;
   }
 }
 
@@ -2512,6 +2870,7 @@ void startWebUi() {
     server.on("/", HTTP_GET, []() { if (authed()) sendPage(); });
     server.on("/vpn", HTTP_POST, handleVpn);
     server.on("/mqtt", HTTP_POST, handleMqtt);
+    server.on("/remote", HTTP_POST, handleRemote);
     server.on("/sound", HTTP_POST, []() {
       if (!authed()) return;
       cfg.sound = !cfg.sound;
@@ -2526,9 +2885,7 @@ void startWebUi() {
     server.on("/api/status", HTTP_GET, handleStatus);
     server.on("/test", HTTP_POST, []() {
       if (!authed()) return;
-      bool was = cfg.sound; cfg.sound = true;
-      playPattern(PAT_LOW);
-      cfg.sound = was;
+      testSound();
       sendPage("Playing test sound.");
     });
     server.on("/forgetwifi", HTTP_POST, []() {
@@ -2536,8 +2893,9 @@ void startWebUi() {
       server.send(200, "text/html", "<body style='background:#111;color:#eee;font-family:sans-serif'>"
                   "Wi-Fi forgotten. Join the Nightscout-Monitor network to set it up again.</body>");
       delay(500);
+      trialClear();
       wm.resetSettings();
-      ESP.restart();
+      restartNow();
     });
     server.onNotFound([]() { server.sendHeader("Location", "/"); server.send(302); });
   }
@@ -2548,6 +2906,185 @@ void startWebUi() {
   MDNS.end();
   if (MDNS.begin("nightscout")) MDNS.addService("http", "tcp", 80);
   Serial.printf("Settings page: http://%s  (http://nightscout.local)\n", WiFi.localIP().toString().c_str());
+}
+
+// ---------------------------------------------------------------------------
+//  Settings over MQTT (loop()'s side of remote control)
+// ---------------------------------------------------------------------------
+// [remote settings]
+void remoteGet(JsonObject o) {
+  o["url"] = cfg.url;
+  o["units"] = cfg.mmol ? "mmol" : "mgdl";
+  o["ulow"] = serialized(bgForForm(cfg.urgentLow));
+  o["low"] = serialized(bgForForm(cfg.low));
+  o["high"] = serialized(bgForForm(cfg.high));
+  o["uhigh"] = serialized(bgForForm(cfg.urgentHigh));
+  o["sound"] = cfg.sound; o["flip"] = cfg.flip; o["invert"] = cfg.invert;
+  o["nstart"] = cfg.nightStart; o["nend"] = cfg.nightEnd;
+  o["bday"] = cfg.briDay; o["bnight"] = cfg.briNight;
+  o["mqhost"] = cfg.mqHost; o["mqport"] = cfg.mqPort; o["mquser"] = cfg.mqUser; o["mqtopic"] = cfg.mqTopic;
+  o["mqbg"] = cfg.mqBg; o["mqcmd"] = cfg.mqCmd; o["mqvpn"] = cfg.mqVpn;
+  o["wgon"] = cfg.wgOn; o["wgaddr"] = cfg.wgAddr; o["wggw"] = cfg.wgGw; o["wgpub"] = cfg.wgPeerPub;
+  o["wghost"] = cfg.wgHost; o["wgport"] = cfg.wgPort;
+  o["wifi_ssid"] = WiFi.SSID();
+  JsonObject has = o["has"].to<JsonObject>();       // secrets are never sent, only whether they're set
+  has["secret"] = cfg.secret.length() > 0;
+  has["webpass"] = cfg.webPass.length() > 0;
+  has["mqpass"] = cfg.mqPass.length() > 0;
+  has["wgpriv"] = cfg.wgPriv.length() > 0;
+  has["wifi_pass"] = WiFi.psk().length() > 0;
+}
+
+// Reads one kind of value. False (with a reason in wrong) if it isn't that.
+bool takeText(const char* name, JsonVariant v, String& to, unsigned longest, String& wrong) {
+  if (!v.is<const char*>()) { wrong = String(name) + " must be text"; return false; }
+  String t = v.as<const char*>();
+  if (!strstr(name, "pass") && strcmp(name, "wifi_ssid")) t.trim();   // spaces can be part of those
+  if (t.length() > longest) { wrong = String(name) + " is too long"; return false; }
+  to = t;
+  return true;
+}
+bool takeBool(const char* name, JsonVariant v, bool& to, String& wrong) {
+  if (!v.is<bool>()) { wrong = String(name) + " must be true or false"; return false; }
+  to = v.as<bool>();
+  return true;
+}
+bool takeInt(const char* name, JsonVariant v, int& to, int low, int high, String& wrong) {
+  if (!v.is<int>() || v.as<int>() < low || v.as<int>() > high) {
+    wrong = String(name) + " must be " + String(low) + " to " + String(high); return false;
+  }
+  to = v.as<int>();
+  return true;
+}
+bool takeBg(const char* name, JsonVariant v, int& to, String& wrong) {
+  bgRejected = !v.is<float>();
+  if (!bgRejected) to = parseBg(String(v.as<float>(), 1), to);
+  if (bgRejected) wrong = String(name) + " must be 2 to 25 mmol/L or 36 to 450 mg/dL";
+  return !bgRejected;
+}
+
+// Works on n, so nothing is changed unless all of it is right.
+String remoteCheck(JsonObject o, Settings& n, String& ssid, String& wifiPass) {
+  String wrong;
+  bool bg = false, wifi = false, wifiPassGiven = false;
+  if (o.size() == 0) return "nothing to change";
+  for (JsonPair kv : o) {
+    const char* k = kv.key().c_str();
+    JsonVariant v = kv.value();
+    #define IS(name) (!strcmp(k, name))
+    bool ok;
+    if (IS("url")) {
+      ok = takeText(k, v, n.url, 128, wrong);
+      if (ok && n.url.isEmpty()) return "url can't be empty";
+      n.url = normaliseUrl(n.url);
+    }
+    else if (IS("secret"))  ok = takeText(k, v, n.secret, 128, wrong);
+    else if (IS("units")) {
+      String u;
+      ok = takeText(k, v, u, 4, wrong);
+      if (ok && u != "mmol" && u != "mgdl") return "units must be mmol or mgdl";
+      n.mmol = u == "mmol";
+    }
+    else if (IS("ulow"))    { bg = true; ok = takeBg(k, v, n.urgentLow, wrong); }
+    else if (IS("low"))     { bg = true; ok = takeBg(k, v, n.low, wrong); }
+    else if (IS("high"))    { bg = true; ok = takeBg(k, v, n.high, wrong); }
+    else if (IS("uhigh"))   { bg = true; ok = takeBg(k, v, n.urgentHigh, wrong); }
+    else if (IS("sound"))   ok = takeBool(k, v, n.sound, wrong);
+    else if (IS("flip"))    ok = takeBool(k, v, n.flip, wrong);
+    else if (IS("invert"))  ok = takeBool(k, v, n.invert, wrong);
+    else if (IS("nstart"))  ok = takeInt(k, v, n.nightStart, 0, 23, wrong);
+    else if (IS("nend"))    ok = takeInt(k, v, n.nightEnd, 0, 23, wrong);
+    else if (IS("bday"))    ok = takeInt(k, v, n.briDay, 10, 255, wrong);
+    else if (IS("bnight"))  ok = takeInt(k, v, n.briNight, 1, 255, wrong);
+    else if (IS("webpass")) {
+      ok = takeText(k, v, n.webPass, 64, wrong);
+      if (ok && n.webPass.length() < 6) return "webpass must be at least 6 characters";
+    }
+    else if (IS("mqhost"))  ok = takeText(k, v, n.mqHost, 128, wrong);
+    else if (IS("mqport"))  ok = takeInt(k, v, n.mqPort, 1, 65535, wrong);
+    else if (IS("mquser"))  ok = takeText(k, v, n.mqUser, 128, wrong);
+    else if (IS("mqpass"))  ok = takeText(k, v, n.mqPass, 128, wrong);
+    else if (IS("mqtopic")) ok = takeText(k, v, n.mqTopic, 100, wrong);
+    else if (IS("mqbg"))    ok = takeBool(k, v, n.mqBg, wrong);
+    else if (IS("mqcmd"))   ok = takeBool(k, v, n.mqCmd, wrong);
+    else if (IS("mqvpn"))   ok = takeBool(k, v, n.mqVpn, wrong);
+    else if (IS("wgon"))    ok = takeBool(k, v, n.wgOn, wrong);
+    else if (IS("wgpriv"))  ok = takeText(k, v, n.wgPriv, 64, wrong);
+    else if (IS("wgaddr"))  ok = takeText(k, v, n.wgAddr, 15, wrong);
+    else if (IS("wggw"))    ok = takeText(k, v, n.wgGw, 15, wrong);
+    else if (IS("wgpub"))   ok = takeText(k, v, n.wgPeerPub, 64, wrong);
+    else if (IS("wghost"))  ok = takeText(k, v, n.wgHost, 128, wrong);
+    else if (IS("wgport"))  ok = takeInt(k, v, n.wgPort, 1, 65535, wrong);
+    else if (IS("wifi_ssid")) { wifi = true; ok = takeText(k, v, ssid, 32, wrong); }
+    else if (IS("wifi_pass")) { wifiPassGiven = true; ok = takeText(k, v, wifiPass, 63, wrong); }
+    else return String("unknown setting: ") + k;
+    #undef IS
+    if (!ok) return wrong;
+  }
+  if (bg && !(n.urgentLow < n.low && n.low < n.high && n.high < n.urgentHigh))
+    return "the alarm levels must go up in order: urgent low, low, high, urgent high";
+  if (wifi != wifiPassGiven) return "wifi_ssid and wifi_pass must be sent together";
+  if (wifi && ssid.isEmpty()) return "wifi_ssid can't be empty";
+  if (wifiPass.length() && wifiPass.length() < 8) return "wifi_pass must be at least 8 characters, or empty for an open network";
+  if (n.wgOn) {
+    IPAddress ip;
+    if (!wgConfigured(n)) return "the VPN isn't fully set up";
+    if (!ip.fromString(n.wgAddr) || !ip.fromString(n.wgGw)) return "the VPN addresses must look like 10.99.0.2";
+  }
+  if (n.mqVpn && !n.wgOn) return "MQTT can't go through the VPN while the VPN is off";
+  return checkMqtt(n);
+}
+
+void remoteSet(JsonObject o, JsonDocument& answer) {
+  Settings n = cfg;
+  String ssid, wifiPass;
+  String wrong = remoteCheck(o, n, ssid, wifiPass);
+  if (wrong.isEmpty() && restartAt) wrong = "about to restart, try again in a minute";
+  answer["ok"] = wrong.isEmpty();
+  if (wrong.length()) { answer["error"] = wrong; return; }
+
+  bool restarting = ssid.length() || !sameConnection(n, cfg), soundWas = cfg.sound;
+  if (restarting) {                           // used from the restart on, so this answer still gets out
+    nextCfg = n; haveNext = true;
+    nextSsid = ssid; nextWifiPass = wifiPass;
+    copyConnection(n, cfg);
+  }
+  applySettings(n);
+  if (cfg.sound != soundWas) showSoundNotice();
+  mqttLastCommand = restarting ? "trying new connection settings" : "settings changed";
+  mqttCommandDone = true;
+  if (restarting) {
+    stopSound();
+    drawMessage("Restarting...", "New connection settings");
+    restartAt = millis() + 3000;
+  }
+  answer["restarting"] = restarting;
+}
+// [/remote settings]
+
+void remoteLoop() {
+  RemoteAsk a;
+  if (remoteAsks && xQueueReceive(remoteAsks, &a, 0) == pdTRUE) {
+    JsonDocument q, answer;
+    bool late = elapsed(a.at, 10000);         // the sender has probably given up, so don't surprise anyone
+    bool bad = (bool)deserializeJson(q, a.json);
+    free(a.json);
+    String cmd = q["cmd"] | "";
+    if (bad || late) { answer["ok"] = false; answer["error"] = "busy, try again"; }
+    else if (cmd == "get") { answer["ok"] = true; remoteGet(answer["settings"].to<JsonObject>()); }
+    else if (cmd == "set") remoteSet(q["settings"].as<JsonObject>(), answer);
+    else if (cmd == "test") { testSound(); answer["ok"] = true; }
+    else { answer["ok"] = false; answer["error"] = "unknown command"; }
+    String s; serializeJson(answer, s);
+    char* out = strdup(s.c_str());
+    xQueueSend(remoteAnswers, &out, 0);       // always room: one request at a time
+  }
+
+  if (remoteInstalled && !restartAt && !alarmActive) {
+    stopSound();
+    drawMessage("Firmware updated", "Restarting...");
+    restartAt = millis() + 3000;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2753,6 +3290,7 @@ bool connectWifi(const String& ssid, const String& pass) {
   drawMessage("Connecting...", ssid.c_str());
   String oldSsid = WiFi.SSID(), oldPass = WiFi.psk();
   if (webRunning) { server.stop(); webRunning = false; }
+  trialClear();                               // someone is here choosing for themselves
   WiFi.disconnect();
   delay(200);
   WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr);   // also saved for next boot
@@ -2934,6 +3472,7 @@ void setup() {
   setLed(false, false, false);
 
   loadSettings();
+  trialBegin();
 
   backlightInit();
   setBacklight(0);
@@ -2966,10 +3505,12 @@ void setup() {
     firstRunWifi(apPass);                         // first run: phone portal, or tap to set up on screen
   } else {
     wm.setConfigPortalTimeout(180);               // Wi-Fi gone? portal for 3 min, then keep retrying
+    if (trialOn || fwOnTrial) wm.setEnableConfigPortal(false);   // these sort themselves out sooner
     wm.autoConnect(PORTAL_AP_NAME, apPass);
   }
   WiFi.mode(WIFI_STA);
   for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED; i++) delay(100);
+  if (trialWifi && WiFi.status() != WL_CONNECTED) trialUndo();   // wrong name or password: don't wait 5 minutes
   startWebUi();
   mqttStart();
 
@@ -3002,7 +3543,7 @@ void loop() {
   bool wifiNow = WiFi.status() == WL_CONNECTED;
   if (lastWifi && !wifiNow) wifiDropCount++;
   lastWifi = wifiNow;
-  if (restartAt && !before(restartAt)) ESP.restart();
+  if (restartAt && !before(restartAt)) restartNow();
 
   if (!job.running && WiFi.status() == WL_CONNECTED && cfg.url.length() &&
       (lastPollMs == 0 || elapsed(lastPollMs, POLL_INTERVAL_MS))) {
@@ -3023,6 +3564,8 @@ void loop() {
   updateAlarm();
   updateBacklight();
   updateLed();
+  remoteLoop();
+  trialLoop();
   mqttLoop();
 
   if (noticeUntil && (alarmActive || !before(noticeUntil))) { noticeUntil = 0; needRedraw = true; }

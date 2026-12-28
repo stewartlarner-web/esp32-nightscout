@@ -2,8 +2,8 @@
 // ---------------------------------------------------------------------------
 //  Small MQTT 3.1.1 client.
 //  It runs in its own task, so a slow or missing broker can never hold up the
-//  alarms, screen or touch. It listens to one topic at most, for the restart
-//  command, and only when that's allowed on the settings page.
+//  alarms, screen or touch. It listens only to the topics allowed on the
+//  settings page: the restart command, and remote control (mqtt_remote.h).
 //  Two ways to reach the broker: plain MQTT, or MQTT over WSS (a secure
 //  WebSocket), for a broker behind something like a Cloudflare Tunnel.
 //  There's no Arduino code in here, so it can also be tested on a PC. The
@@ -149,12 +149,14 @@ public:
 
 class MqttLink {
   MqttStream* io;
-  bool isUp = false, ws = false, subOk = false;
+  bool isUp = false, ws = false;
+  uint8_t subs = 0;             // one bit for each topic the broker has agreed to
   uint32_t (*rnd)() = NULL;
   uint32_t lastRx = 0, lastPing = 0, keepMs = 30000;
   std::string raw;              // received, still inside WebSocket frames
+  uint64_t frameLeft = 0;       // rest of the WebSocket frame being read
   std::string in;               // received MQTT bytes
-  static const size_t MAX_IN = 4096;   // the broker only ever sends us a few bytes
+  static const size_t MAX_IN = 4400;   // longest message taken (remote control sends up to 4000 bytes)
 
   static void addStr(std::string& o, const std::string& s) {
     o += (char)(s.size() >> 8); o += (char)(s.size() & 0xFF); o += s;
@@ -187,36 +189,47 @@ class MqttLink {
   }
   bool sendAll(const std::string& d, uint32_t ms) { return ws ? sendFrame(0x2, d, ms) : sendRaw(d, ms); }
 
-  // Takes whole frames out of raw. False = closed or nonsense.
+  // Takes the contents of WebSocket frames out of raw. A frame can hold part of
+  // an MQTT packet or several of them. False = closed or nonsense.
   bool unwrap() {
     for (;;) {
+      if (frameLeft) {
+        size_t n = raw.size() < frameLeft ? raw.size() : (size_t)frameLeft;
+        in.append(raw, 0, n);
+        raw.erase(0, n);
+        frameLeft -= n;
+        if (frameLeft) return true;
+      }
       if (raw.size() < 2) return true;
       const uint8_t* b = (const uint8_t*)raw.data();
-      size_t len = b[1] & 0x7F, head = 2;
-      if ((b[1] & 0x80) || len == 127) return false;        // servers never mask; far too long
-      if (len == 126) {
-        if (raw.size() < 4) return true;
-        len = (b[2] << 8) | b[3]; head = 4;
-      }
-      if (len > MAX_IN) return false;
-      if (raw.size() < head + len) return true;
       uint8_t op = b[0] & 0x0F;
-      std::string d = raw.substr(head, len);
-      raw.erase(0, head + len);
-      if (op == 0x0 || op == 0x2) in += d;
-      else if (op == 0x9) { if (!sendFrame(0xA, d, 3000)) return false; }
-      else if (op != 0xA) return false;                     // 8 = closing; text isn't MQTT
+      uint64_t len = b[1] & 0x7F;
+      size_t head = 2;
+      if (b[1] & 0x80) return false;                        // servers never mask
+      if (len >= 126) {
+        head = len == 126 ? 4 : 10;
+        if (raw.size() < head) return true;
+        len = 0;
+        for (size_t i = 2; i < head; i++) len = (len << 8) | b[i];
+      }
+      if (op == 0x0 || op == 0x2) { raw.erase(0, head); frameLeft = len; continue; }
+      if (len > 125 || (op != 0x9 && op != 0xA)) return false;   // 8 = closing; text isn't MQTT
+      if (raw.size() < head + len) return true;
+      std::string d = raw.substr(head, (size_t)len);
+      raw.erase(0, head + (size_t)len);
+      if (op == 0x9 && !sendFrame(0xA, d, 3000)) return false;
     }
   }
-  // Reads whatever has arrived. False = connection gone.
-  bool receive(uint32_t waitMs) {
+  // Reads some of what has arrived, and says how much. False = connection gone.
+  bool receive(uint32_t waitMs, int* got = NULL) {
+    if (got) *got = 0;
     if (!io->wait(false, waitMs)) return true;
-    char buf[256];
+    char buf[1024];
     int n = io->read(buf, sizeof(buf));
     if (n < 0) return false;
     if (n == 0) return true;
+    if (got) *got = n;
     (ws ? raw : in).append(buf, n);
-    if (raw.size() > MAX_IN + 512 || in.size() > MAX_IN) return false;
     return !ws || unwrap();
   }
 
@@ -264,7 +277,9 @@ class MqttLink {
       std::string d = in.substr(at, len);
       in.erase(0, at + len);
       lastRx = now;
-      if ((head & 0xF0) == 0x90) subOk = d.size() == 3 && (uint8_t)d[2] <= 2;   // 0x80 = not allowed
+      if ((head & 0xF0) == 0x90) {                          // answer to subscribe()
+        if (d.size() == 3 && (uint8_t)d[2] <= 2 && (uint8_t)d[1] < 8) subs |= 1 << d[1];   // 0x80 = not allowed
+      }
       else if ((head & 0xF0) == 0x30) {
         if (d.size() < 2) return false;
         size_t tl = ((uint8_t)d[0] << 8) | (uint8_t)d[1], skip = 2 + tl + ((head & 0x06) ? 2 : 0);
@@ -282,8 +297,8 @@ public:
 
   explicit MqttLink(MqttStream& s) : io(&s) {}
   bool up() const { return isUp; }
-  void close() { io->close(); isUp = false; subOk = false; raw.clear(); in.clear(); }
-  bool subscribed() const { return isUp && subOk; }        // the broker has agreed
+  void close() { io->close(); isUp = false; subs = 0; frameLeft = 0; raw.clear(); in.clear(); }
+  bool subscribed(uint8_t id) const { return isUp && (subs & (1 << id)); }   // the broker has agreed
 
   // Returns MQ_CONNECTED, or the reason it couldn't connect.
   MqttState connect(const MqttOptions& o, uint32_t (*clock)()) {
@@ -337,20 +352,23 @@ public:
     return true;
   }
 
-  bool subscribe(const std::string& topic) {
+  // id: 1-7, a different one for each topic
+  bool subscribe(const std::string& topic, uint8_t id) {
     if (!isUp) return false;
     std::string p(1, (char)0x82);
     addLen(p, 5 + topic.size());
-    p += (char)0; p += (char)1; addStr(p, topic); p += (char)0;
+    p += (char)0; p += (char)id; addStr(p, topic); p += (char)0;
     if (!sendAll(p, 8000)) { close(); return false; }
     return true;
   }
 
-  // Call often. Sends pings and notices a dead connection; false = lost.
-  bool loop(uint32_t now) {
+  // Call often. Waits up to waitMs for something to arrive, then deals with
+  // it. Sends pings and notices a dead connection; false = lost.
+  bool loop(uint32_t now, uint32_t waitMs = 0) {
     if (!isUp) return false;
-    if (!receive(0)) { close(); return false; }
-    if (!packets(now)) { close(); return false; }
+    for (int i = 0, got = 1; i < 16 && got; i++) {
+      if (!receive(i ? 0 : waitMs, &got) || !packets(now)) { close(); return false; }
+    }
     if ((uint32_t)(now - lastRx) > keepMs + keepMs / 2) { close(); return false; }
     if ((uint32_t)(now - lastPing) > keepMs / 2) {
       lastPing = now;

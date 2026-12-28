@@ -3,6 +3,19 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.12 - 2026-12-28
+- New *Remote control over MQTT* on the settings page, off to begin with. The
+  web page can then change every setting, play the test sound and install new
+  firmware through the broker, without the VPN. Everything is encrypted with a
+  key that each monitor makes for itself. See `MQTT.md`.
+- A Wi-Fi, broker or VPN change made this way is undone by itself if the
+  monitor can't reach the broker again within 5 minutes.
+- New firmware, however it's installed, has to work before it's kept. If it
+  can't join Wi-Fi, or can't reach the broker or Nightscout when the old
+  version could, the monitor goes back to the old version.
+- The VPN is still there and works as before.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.11 - 2026-12-28
 - Restart over MQTT now works during an alarm or a low too. If the alarm still
   applies, it sounds again once the monitor has restarted and fetched a
