@@ -23,7 +23,7 @@ rely on it to wake them for a low. Treat every change with that in mind.
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
 | `MQTT.md` | MQTT set-up, topics and fields |
-| `dashboard/` | Web page for all the monitors, run on a home web server (plain PHP 7.4+, no extensions or database; nothing runs between page requests, so state comes from the broker's kept messages) |
+| `dashboard/` | Web page for all the monitors, run on a home web server (plain PHP 7.4+, no database, `openssl` for WSS and remote control; nothing runs between page requests, so state comes from the broker's kept messages) |
 
 ## Hardware (don't change without a reason)
 
@@ -95,10 +95,12 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   builds the message. Send-only: don't subscribe or add remote commands
   without the user asking. With "only through the VPN" ticked it must never
   fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
-- **Dashboard** (`dashboard/`): reads state from MQTT, but changes settings and
-  firmware over HTTP through the monitor's settings page. The only thing it
-  sends over MQTT is `reboot` to `<topic>/command`, never retained, and only when
-  the state message's `commands` list contains `reboot`. The broker address is
+- **Dashboard** (`dashboard/`): reads state from MQTT. Settings and firmware go
+  over MQTT (class `Remote`, AES-256-GCM with a key per monitor) when a key is saved
+  and the state message's `commands` list contains `settings` or `update`,
+  otherwise over HTTP through the monitor's settings page. Keep both ways working.
+  `reboot` goes to `<topic>/command`, only when `commands` contains it. Nothing it
+  sends is retained. Keys and passwords never go to the browser. The broker address is
   read the same way in both places: a plain host, or `wss://host[:port][/path]`
   with 443 and `/mqtt` as defaults. It depends on the `/save` form's field names, the
   "Sends to <b>topic/state</b>" line (how it checks it has the right monitor),

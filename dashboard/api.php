@@ -10,6 +10,29 @@ function not_updating($id)
     if ($l) fclose($l);
 }
 
+/** The update that's running or was last run, for the page to follow. */
+function updating()
+{
+    $u = load_file('updating');
+    if (!isset($u['run'])) return null;
+    // it says how it's getting on every few seconds over MQTT; the direct way can't
+    $u['lost'] = !$u['done'] && microtime(true) - $u['at'] > ($u['via'] === 'mqtt' ? 75 : 170);
+    return $u;
+}
+
+/** Runs $job, and if it fails for a monitor that could be managed over MQTT, offers that. */
+function or_key($id, $state, callable $job)
+{
+    try {
+        return $job(manage($id, $state));
+    } catch (Problem $e) {
+        if ($e->kind === 'error' && !($e instanceof MqttProblem) && !isset(own($id)['key'])
+            && in_array('settings', (array)($state['commands'] ?? []), true))
+            throw new Problem($e->getMessage() . ' It can also be managed over MQTT, if you have its remote key.', 'key');
+        throw $e;
+    }
+}
+
 function answer($do, $post, $q)
 {
     $id = $q['id'] ?? null;
@@ -22,9 +45,11 @@ function answer($do, $post, $q)
                 return strcasecmp($a['name'], $b['name']) ?: strcmp($a['id'], $b['id']);
             });
             return ['broker' => ['ok' => $look['ok'], 'text' => $look['text']],
-                'monitors' => $views, 'file' => load_file('firmware') ?: null];
+                'monitors' => $views, 'file' => load_file('firmware') ?: null, 'updating' => updating()];
         }
-        if ($do === 'settings') return (new MonitorPage($id, known(look(), $id)['state']))->read();
+        if ($do === 'settings') return or_key($id, known(look(), $id)['state'], function ($way) {
+            return $way->read();
+        });
         throw new Problem('The dashboard didn\'t understand that.');
     }
 
@@ -32,12 +57,18 @@ function answer($do, $post, $q)
         case 'settings':
             $m = known(look(), $id);
             not_updating($id);
-            return (new MonitorPage($id, $m['state']))->save(is_array($q['changes'] ?? null) ? $q['changes'] : []);
+            return manage($id, $m['state'])->save(is_array($q['changes'] ?? null) ? $q['changes'] : []);
 
         case 'test':
             $m = known(look(), $id);
             not_updating($id);
-            return ['message' => (new MonitorPage($id, $m['state']))->test_sound()];
+            return ['message' => manage($id, $m['state'])->test_sound()];
+
+        case 'pair':
+            $m = known(look(), $id);
+            not_updating($id);
+            set_own($id, ['key' => (new MonitorPage($id, $m['state']))->pair()]);
+            return [];
 
         case 'monitor':
             known(look(), $id);
@@ -50,6 +81,11 @@ function answer($do, $post, $q)
             }
             if (!empty($q['forget_password'])) $v['password'] = '';
             elseif (is_string($q['password'] ?? null) && $q['password'] !== '') $v['password'] = $q['password'];
+            if (!empty($q['forget_key'])) $v['key'] = '';
+            elseif (is_string($q['key'] ?? null) && trim($q['key']) !== '') {
+                $v['key'] = preg_replace('/\s+/', '', $q['key']);
+                if (!preg_match('/^[\x21-\x7E]{16,64}$/D', $v['key'])) throw new Problem('That doesn\'t look like a remote key. It\'s 32 characters long.');
+            }
             set_own($id, $v);
             return [];
 
@@ -72,7 +108,7 @@ function answer($do, $post, $q)
             unset($c['monitors'][$id]);
             save_file('cache', $c);
             fclose($l);
-            set_own($id, ['name' => '', 'host' => '', 'password' => '']);
+            set_own($id, ['name' => '', 'host' => '', 'password' => '', 'key' => '']);
             return [];
 
         case 'reboot':
@@ -85,7 +121,7 @@ function answer($do, $post, $q)
                 throw new Problem('It isn\'t set to allow this. Tick "Allow restart over MQTT" on its own page.');
             try {
                 $mq = new Mqtt();
-                $mq->command($id, 'reboot');
+                $mq->publish("$id/command", 'reboot');
                 $mq->close();
             } catch (Problem $e) {
                 throw new Problem('Not rebooted: ' . $e->getMessage());
@@ -100,21 +136,46 @@ function answer($do, $post, $q)
                 throw new Problem('The firmware file has changed. Choose it again.');
             $l = lock('update', false);
             if (!$l) throw new Problem('An update is already running.');
-            save_file('updating', ['id' => $id]);
-            $look = look(true);
-            $m = known($look, $id);
-            if (link_of($m, $look['ok']) !== 'online') throw new Problem('Not updated: it isn\'t online.');
-            if ($m['state']['board'] !== $file['board']) throw new Problem('Not updated: that file is for the other kind of board.');
-            if (in_array($m['state']['alarm'], ['LOW', 'URGENT LOW'], true))
-                throw new Problem('Not updated: it has a low alarm right now, and it can\'t sound alarms while updating.');
-            ignore_user_abort(true);             // never stop half way through sending
-            set_time_limit(180);
-            $page = new MonitorPage($id, $m['state']);
-            $page->read();                       // right monitor, right password
-            $page->upload($data);
-            return [];
+            $run = ['id' => $id, 'run' => (string)($q['run'] ?? ''), 'via' => 'direct', 'pct' => null, 'done' => false, 'error' => '', 'at' => microtime(true)];
+            save_file('updating', $run);
+            try {
+                send_firmware($id, $data, $file, $run);
+                $run['done'] = true;
+            } catch (Problem $e) {
+                $run['done'] = true;
+                $run['error'] = $e instanceof MqttProblem ? 'The connection to the MQTT broker failed: ' . $e->getMessage() . '.' : $e->getMessage();
+                throw $e;
+            } finally {
+                if (!$run['done']) $run['error'] = 'The dashboard had a problem while sending. The web server\'s error log has the details.';
+                $run['done'] = true;
+                save_file('updating', ['at' => microtime(true)] + $run);
+            }
+            return ['via' => $run['via']];
     }
     throw new Problem('The dashboard didn\'t understand that.');
+}
+
+function send_firmware($id, $data, $file, array &$run)
+{
+    $look = look(true);
+    $m = known($look, $id);
+    if (link_of($m, $look['ok']) !== 'online') throw new Problem('Not updated: it isn\'t online.');
+    if ($m['state']['board'] !== $file['board']) throw new Problem('Not updated: that file is for the other kind of board.');
+    if (in_array($m['state']['alarm'], ['LOW', 'URGENT LOW'], true))
+        throw new Problem('Not updated: it has a low alarm right now, and it can\'t sound alarms while updating.');
+    ignore_user_abort(true);             // never stop half way through sending
+    set_time_limit(1800);
+    $way = manage($id, $m['state'], 'update');
+    if ($way instanceof Remote) $run['via'] = 'mqtt';
+    else $way->read();                   // right monitor, right password
+    $run['at'] = microtime(true);
+    save_file('updating', $run);
+    $way->upload($data, $file, function ($pct) use (&$run) {
+        if (microtime(true) - $run['at'] < 1) return;
+        $run['at'] = microtime(true);
+        $run['pct'] = $pct;
+        save_file('updating', $run);
+    });
 }
 
 /** The file comes in small pieces, so the web server's upload limit doesn't matter. */
@@ -165,7 +226,7 @@ try {
     }
 } catch (Problem $e) {
     $code = 400;
-    $out = ['error' => $e->getMessage(), 'kind' => $e->kind];
+    $out = ['error' => $e instanceof MqttProblem ? 'The connection to the MQTT broker failed: ' . $e->getMessage() . '.' : $e->getMessage(), 'kind' => $e->kind];
 } catch (Throwable $e) {
     error_log('Dashboard: ' . $e);
     $code = 500;

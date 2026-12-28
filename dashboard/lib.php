@@ -1,8 +1,8 @@
 <?php
 // Nightscout Monitor dashboard: everything behind the web page.
 // It reads each monitor's state from the MQTT broker, and changes settings or
-// updates firmware through the monitor's own settings page. The only order it
-// sends over MQTT is "reboot". Needs PHP 7.4 or newer and no extensions. See README.md.
+// updates firmware either through the monitor's own settings page or, with a
+// remote key, encrypted over MQTT (the format is in MQTT-REMOTE.md). Needs PHP 7.4 or newer . See README.md.
 
 const DATA_DIR = __DIR__ . '/data';
 const STALE_MINUTES = 15;        // same as STALE_MINUTES in the sketch
@@ -16,6 +16,11 @@ const CHIPS = [0 => 'ESP32-32E', 9 => 'ESP32-S3-Touch-LCD-2.8'];   // chip id in
 const ALARMS = ['URGENT LOW' => 'Urgent low', 'LOW' => 'Low', 'HIGH' => 'High', 'URGENT HIGH' => 'Urgent high', 'NO DATA' => 'No data'];
 const TEXT_FIELDS = ['url', 'secret', 'units', 'ulow', 'low', 'high', 'uhigh', 'nstart', 'nend', 'bday', 'bnight'];
 const TICK_FIELDS = ['sound', 'flip', 'invert'];
+// The ones below, and the monitor's password, can only be changed over MQTT
+const REMOTE_TEXT = ['webpass', 'mqhost', 'mqport', 'mquser', 'mqpass', 'wgpriv', 'wgaddr', 'wggw', 'wgpub', 'wghost', 'wgport', 'wifi_ssid', 'wifi_pass'];
+const REMOTE_TICKS = ['mqbg', 'mqcmd', 'mqvpn', 'wgon'];
+const REMOTE_NUMBERS = ['ulow', 'low', 'high', 'uhigh', 'nstart', 'nend', 'bday', 'bnight', 'mqport', 'wgport'];
+const REMOTE_SECRETS = ['secret', 'webpass', 'mqpass', 'wgpriv', 'wifi_pass'];      // never sent back; blank = keep the saved one
 
 /** Something to tell the user. kind "password" asks for the monitor's password. */
 class Problem extends Exception
@@ -26,6 +31,11 @@ class Problem extends Exception
         parent::__construct($text);
         $this->kind = $kind;
     }
+}
+
+/** Trouble with the broker. The text is only the reason, such as "connection lost". */
+class MqttProblem extends Problem
+{
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +116,7 @@ function lock($name, $wait = true)
     return flock($f, $wait ? LOCK_EX : LOCK_EX | LOCK_NB) ? $f : null;
 }
 
-/** What the user entered for one monitor: name, host, password. */
+/** What's saved for one monitor: name, host, password, key. */
 function own($id)
 {
     return load_file('monitors')[$id] ?? [];
@@ -201,7 +211,7 @@ class Mqtt
     {
         while ($out !== '') {
             $w = @fwrite($this->s, $out);
-            if (!$w) throw new Problem('connection lost');
+            if (!$w) throw new MqttProblem('connection lost');
             $out = (string)substr($out, $w);
         }
     }
@@ -223,10 +233,10 @@ class Mqtt
             $len = $b & 0x7F;
             if ($len === 126) $len = unpack('n', $this->raw(2))[1];
             elseif ($len === 127) $len = unpack('J', $this->raw(8))[1];
-            if ($b & 0x80 || $len < 0 || $len > 1 << 24) throw new Problem('the server\'s reply isn\'t MQTT');
+            if ($b & 0x80 || $len < 0 || $len > 1 << 24) throw new MqttProblem('the server\'s reply isn\'t MQTT');
             $data = $len ? $this->raw($len) : '';
             $kind = $a & 0x0F;
-            if ($kind === 8) throw new Problem('connection lost');
+            if ($kind === 8) throw new MqttProblem('connection lost');
             if ($kind === 9) $this->write(self::frame(0xA, $data));
             elseif ($kind < 3) $this->in .= $data;
         }
@@ -240,12 +250,12 @@ class Mqtt
         $buf = '';
         while (strlen($buf) < $n) {
             $left = $this->until - microtime(true);
-            if ($left <= 0) throw new Problem('the broker is too slow to answer');
+            if ($left <= 0) throw new MqttProblem('the broker is too slow to answer');
             stream_set_timeout($this->s, (int)$left, (int)(($left - (int)$left) * 1e6));
             $part = fread($this->s, min(65536, $n - strlen($buf)));
             if ($part === false || $part === '') {
                 if (stream_get_meta_data($this->s)['timed_out']) continue;
-                throw new Problem('connection lost');
+                throw new MqttProblem('connection lost');
             }
             $buf .= $part;
         }
@@ -257,7 +267,7 @@ class Mqtt
         $first = ord($this->exact(1));
         $n = $shift = 0;
         do {
-            if ($shift > 21) throw new Problem('the server\'s reply isn\'t MQTT');
+            if ($shift > 21) throw new MqttProblem('the server\'s reply isn\'t MQTT');
             $b = ord($this->exact(1));
             $n |= ($b & 0x7F) << $shift;
             $shift += 7;
@@ -275,17 +285,17 @@ class Mqtt
         $a = broker_address();
         list('host' => $host, 'port' => $port) = $a;
         $this->until = microtime(true) + $seconds;
-        if (!filter_var($host, FILTER_VALIDATE_IP) && gethostbyname($host) === $host) throw new Problem("can't find $host");
+        if (!filter_var($host, FILTER_VALIDATE_IP) && gethostbyname($host) === $host) throw new MqttProblem("can't find $host");
         // the certificate has to be a real one, and for this name
         $safe = stream_context_create(['ssl' => ['peer_name' => $host, 'verify_peer' => true, 'verify_peer_name' => true, 'SNI_enabled' => true]]);
         $this->s = @stream_socket_client("tcp://$host:$port", $no, $why, 4, STREAM_CLIENT_CONNECT, $safe);
-        if (!$this->s) throw new Problem("no answer from $host:$port");
+        if (!$this->s) throw new MqttProblem("no answer from $host:$port");
         if ($a['tls']) {
             stream_set_timeout($this->s, 5);
             error_clear_last();
             if (@stream_socket_enable_crypto($this->s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT) !== true) {
                 $why = error_get_last()['message'] ?? '';
-                throw new Problem(stripos($why, 'certificate') !== false || stripos($why, 'peer') !== false
+                throw new MqttProblem(stripos($why, 'certificate') !== false || stripos($why, 'peer') !== false
                     ? "$host's security certificate can't be trusted" : "$host:$port didn't make a secure connection");
             }
         }
@@ -296,9 +306,9 @@ class Mqtt
         $this->send(0x10, self::str('MQTT') . chr(4) . chr($flags) . pack('n', 30) . self::str('nsdash-' . bin2hex(random_bytes(5)))
             . ($flags & 0x80 ? self::str($user) : '') . ($flags & 0x40 ? self::str($pass) : ''));
         list($first, $ack) = $this->packet();
-        if ($first !== 0x20 || strlen($ack) !== 2) throw new Problem('the server\'s reply isn\'t MQTT');
-        if ($ack[1] === "\x04" || $ack[1] === "\x05") throw new Problem('the broker refused the user name or password');
-        if ($ack[1] !== "\0") throw new Problem('the broker refused the connection');
+        if ($first !== 0x20 || strlen($ack) !== 2) throw new MqttProblem('the server\'s reply isn\'t MQTT');
+        if ($ack[1] === "\x04" || $ack[1] === "\x05") throw new MqttProblem('the broker refused the user name or password');
+        if ($ack[1] !== "\0") throw new MqttProblem('the broker refused the connection');
     }
 
     /** Turns the connection into a WebSocket. */
@@ -310,16 +320,44 @@ class Mqtt
             . "Sec-WebSocket-Protocol: mqtt\r\nUser-Agent: NightscoutDashboard\r\n\r\n");
         $head = '';
         while (substr($head, -4) !== "\r\n\r\n") {
-            if (strlen($head) > 16384) throw new Problem("$host isn't offering MQTT over WebSockets");
+            if (strlen($head) > 16384) throw new MqttProblem("$host isn't offering MQTT over WebSockets");
             $head .= $this->raw(1);
         }
         $code = preg_match('/^HTTP\/1\.[01] ([0-9]{3})/', $head, $m) ? (int)$m[1] : 0;
-        if ($code >= 500) throw new Problem("$host answered with error $code: the tunnel or the broker behind it is down");
-        if (in_array($code, [301, 302, 303, 307, 401, 403], true)) throw new Problem("$host wants a sign-in or is blocking us (code $code)");
+        if ($code >= 500) throw new MqttProblem("$host answered with error $code: the tunnel or the broker behind it is down");
+        if (in_array($code, [301, 302, 303, 307, 401, 403], true)) throw new MqttProblem("$host wants a sign-in or is blocking us (code $code)");
         $accept = base64_encode(sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', true));
         if ($code !== 101 || !preg_match('/^Sec-WebSocket-Accept: *' . preg_quote($accept, '/') . '\s*$/mi', $head))
-            throw new Problem("$host isn't offering MQTT over WebSockets" . ($code ? " (code $code)" : ''));
+            throw new MqttProblem("$host isn't offering MQTT over WebSockets" . ($code ? " (code $code)" : ''));
         $this->web = true;
+    }
+
+    /** Whether something arrives within this many seconds. */
+    private function ready($seconds)
+    {
+        if ($this->in !== '' || stream_get_meta_data($this->s)['unread_bytes']) return true;
+        $r = [$this->s];
+        $w = $e = null;
+        $seconds = max(0, $seconds);
+        return (bool)stream_select($r, $w, $e, (int)$seconds, (int)(($seconds - (int)$seconds) * 1e6));
+    }
+
+    /** The next new message on this topic (which collect() has asked for), or null if none comes in time. */
+    public function next($topic, $seconds)
+    {
+        $end = microtime(true) + $seconds;
+        while (($left = $end - microtime(true)) > 0) {
+            if (!$this->ready(min($left, 10))) {
+                $this->send(0xC0);               // or the broker thinks we've gone
+                continue;
+            }
+            $this->until = microtime(true) + 10;
+            list($first, $body) = $this->packet();
+            if ($first >> 4 !== 3 || $first & 1 || strlen($body) < 2) continue;
+            $n = unpack('n', $body)[1];
+            if (substr($body, 2, $n) === $topic) return (string)substr($body, 2 + $n + ($first & 0x06 ? 2 : 0));
+        }
+        return null;
     }
 
     /** topic => message, for everything the broker has kept on these topics */
@@ -332,18 +370,13 @@ class Mqtt
         $got = [];
         $end = null;
         while (true) {
-            if ($end !== null) {                 // some brokers send a few late, so wait a moment for them
-                $r = [$this->s];
-                $w = $e = null;
-                $left = $end - microtime(true);
-                if ($left <= 0) break;
-                if ($this->in === '' && !stream_get_meta_data($this->s)['unread_bytes'] && !stream_select($r, $w, $e, 0, (int)($left * 1e6))) break;
-            }
+            // some brokers send a few late, so wait a moment for them
+            if ($end !== null && ($end <= microtime(true) || !$this->ready($end - microtime(true)))) break;
             list($first, $body) = $this->packet();
             if ($first >> 4 === 13) {
                 $end = microtime(true) + 0.2;
             } elseif ($first >> 4 === 9) {
-                if (strspn($body, "\x80", 2) === strlen($body) - 2) throw new Problem('the broker doesn\'t let this user read the topics');
+                if (strspn($body, "\x80", 2) === strlen($body) - 2) throw new MqttProblem('the broker doesn\'t let this user read the topics');
             } elseif ($first >> 4 === 3 && strlen($body) >= 2) {
                 $n = unpack('n', $body)[1];
                 $got[substr($body, 2, $n)] = (string)substr($body, 2 + $n + ($first & 0x06 ? 2 : 0));
@@ -357,9 +390,10 @@ class Mqtt
         $this->send(0x31, self::str($topic));    // an empty kept message = the broker forgets it
     }
 
-    public function command($id, $order)
+    /** Never kept by the broker, or an order would repeat for ever. */
+    public function publish($topic, $message)
     {
-        $this->send(0x30, self::str("$id/command") . $order);   // never kept by the broker, or it would repeat for ever
+        $this->send(0x30, self::str($topic) . $message);
     }
 
     public function close()
@@ -513,7 +547,7 @@ function view($id, $m, $broker_ok)
     $own = own($id);
     return ['id' => $id, 'name' => name_of($id), 'link' => $link, 'age_s' => $age, 'stale' => $stale, 'issues' => $issues,
         'sent' => $m['sent'], 'started' => $m['sent'] === null ? null : $m['sent'] - $s['uptime_s'],
-        'address' => address_of($id, $s), 'own_address' => $own['host'] ?? '', 'has_password' => isset($own['password']), 'state' => $s];
+        'address' => address_of($id, $s), 'own_address' => $own['host'] ?? '', 'has_password' => isset($own['password']), 'has_key' => isset($own['key']), 'state' => $s];
 }
 
 // ---------------------------------------------------------------------------
@@ -601,7 +635,7 @@ class MonitorPage
         $f = self::boxes($page);
         if (!isset($f['units'], $f['sound'], $f['flip'], $f['invert']))
             throw new Problem("{$this->name}'s settings page isn't one this dashboard knows.");
-        return ['fields' => $f, 'open' => strpos($page, '<b>No password set.</b>') !== false];
+        return ['via' => 'direct', 'fields' => $f, 'open' => strpos($page, '<b>No password set.</b>') !== false];
     }
 
     public function save(array $changes)
@@ -625,7 +659,17 @@ class MonitorPage
         return self::message($this->request('POST', '/test', '', 'application/x-www-form-urlencoded'));
     }
 
-    public function upload($data)
+    /** Turns on remote control over MQTT and returns its new key. */
+    public function pair()
+    {
+        $this->read();
+        $reply = $this->request('POST', '/remote', 'action=new', 'application/x-www-form-urlencoded');
+        if (!preg_match('/Remote key: <b>([^<\s]{16,64})<\/b>/', $reply, $m))
+            throw new Problem(self::message($reply) ?: "{$this->name} didn't give a key. It needs firmware 1.0.12 or newer.");
+        return $m[1];
+    }
+
+    public function upload($data, $file, callable $progress)
     {
         $edge = 'nsdash' . bin2hex(random_bytes(12));
         $reply = $this->request('POST', '/update', "--$edge\r\nContent-Disposition: form-data; name=\"fw\"; filename=\"NightscoutMonitor.ino.bin\"\r\n"
@@ -633,6 +677,154 @@ class MonitorPage
         if (strpos($reply, 'Firmware updated') === false)
             throw new Problem(self::message($reply) ?: "{$this->name} didn't accept the file.");
     }
+}
+
+// ---------------------------------------------------------------------------
+//  The same jobs over MQTT, encrypted with the monitor's remote key.
+//  The format is in MQTT-REMOTE.md.
+// ---------------------------------------------------------------------------
+class Remote
+{
+    private $id;
+    private $name;
+    private $key;
+    private $mq = null;
+    private $req = '';
+
+    public function __construct($id)
+    {
+        if (!extension_loaded('openssl')) throw new Problem('Remote control needs PHP\'s openssl extension.');
+        $this->id = $id;
+        $this->name = name_of($id);
+        $this->key = hash('sha256', 'nsmon1' . own($id)['key'], true);
+    }
+
+    /** The next answer to the current request, or null. */
+    private function answer($seconds)
+    {
+        $end = microtime(true) + $seconds;
+        while (($left = $end - microtime(true)) > 0) {
+            $text = $this->mq->next("{$this->id}/remote/reply", $left);
+            $r = $text === null ? null : json_decode($text, true);
+            if (is_array($r) && ($r['id'] ?? null) === $this->req) return $r;
+        }
+        return null;
+    }
+
+    private function ask(array $message)
+    {
+        $this->mq->publish("{$this->id}/remote", json_encode(['id' => $this->req] + $message, JSON_UNESCAPED_SLASHES));
+        $r = $this->answer(15);
+        if (!$r) throw new Problem("{$this->name} didn't answer over MQTT. Check that it's online and that the broker lets this login use its remote topics.");
+        if (isset($r['error'])) $this->refuse((string)$r['error']);
+        return $r;
+    }
+
+    private function refuse($why)
+    {
+        if ($why === 'wrong key or old request') throw new Problem("{$this->name} didn't accept the saved remote key.", 'key');
+        if ($why === 'busy') throw new Problem("{$this->name} is busy. Try again in a minute.");
+        throw new Problem("{$this->name} refused: $why.");
+    }
+
+    /** Sends one encrypted request and returns the decrypted answer. */
+    private function run(array $request)
+    {
+        if (!$this->mq) {
+            $this->mq = new Mqtt();
+            $this->mq->collect(["{$this->id}/remote/reply"]);
+        }
+        $this->req = bin2hex(random_bytes(4));
+        $nonce = $this->ask(['op' => 'hello'])['nonce'] ?? null;
+        if (!is_string($nonce) || !preg_match('/^[0-9a-f]{32}$/Di', $nonce)) throw new Problem("{$this->name} gave an answer this page doesn't understand.");
+        $bound = "nsmon1|{$this->id}|$nonce|{$this->req}|";
+        $iv = random_bytes(12);
+        $sealed = openssl_encrypt(json_encode($request, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'aes-256-gcm', $this->key, OPENSSL_RAW_DATA, $iv, $tag, $bound . 'in', 16);
+        if (strlen($sealed) > 2900) throw new Problem('That\'s too much to change in one go.');       // 4000 bytes once packed
+        $r = $this->ask(['op' => 'run', 'iv' => base64_encode($iv), 'data' => base64_encode($sealed . $tag)]);
+        $iv = base64_decode((string)($r['iv'] ?? ''), true);
+        $data = base64_decode((string)($r['data'] ?? ''), true);
+        $plain = is_string($iv) && strlen($iv) === 12 && is_string($data) && strlen($data) > 16
+            ? openssl_decrypt(substr($data, 0, -16), 'aes-256-gcm', $this->key, OPENSSL_RAW_DATA, $iv, substr($data, -16), $bound . 'out') : false;
+        $a = $plain === false ? null : json_decode($plain, true);
+        if (!is_array($a)) throw new Problem("The answer didn't come from {$this->name}, or its remote key has changed.", 'key');
+        if (($a['ok'] ?? false) !== true) $this->refuse((string)($a['error'] ?? 'no reason given'));
+        return $a;
+    }
+
+    public function read()
+    {
+        $a = $this->run(['cmd' => 'get']);
+        $got = is_array($a['settings'] ?? null) ? $a['settings'] : [];
+        $f = [];
+        foreach (array_merge(TEXT_FIELDS, REMOTE_TEXT) as $k) {
+            if (in_array($k, REMOTE_SECRETS, true)) $f[$k] = '';
+            elseif (isset($got[$k]) && is_scalar($got[$k])) $f[$k] = (string)$got[$k];
+        }
+        foreach (array_merge(TICK_FIELDS, REMOTE_TICKS) as $k) if (is_bool($got[$k] ?? null)) $f[$k] = $got[$k];
+        if (!isset($f['units'], $f['sound'])) throw new Problem("{$this->name} gave an answer this page doesn't understand.");
+        return ['via' => 'mqtt', 'fields' => $f, 'open' => ($a['has']['webpass'] ?? $got['has']['webpass'] ?? true) === false];
+    }
+
+    public function save(array $changes)
+    {
+        $send = [];
+        foreach (array_merge(TEXT_FIELDS, REMOTE_TEXT) as $k) {
+            if (!is_scalar($changes[$k] ?? null) || is_bool($changes[$k])) continue;
+            $v = in_array($k, ['webpass', 'mqpass', 'wifi_pass'], true) ? (string)$changes[$k] : trim((string)$changes[$k]);
+            if ($v === '' && in_array($k, REMOTE_SECRETS, true) && !($k === 'wifi_pass' && isset($changes['wifi_ssid']))) continue;
+            if (in_array($k, REMOTE_NUMBERS, true)) {
+                if (!is_numeric($v)) throw new Problem("\"$v\" isn't a number. Nothing was changed.");
+                $v += 0;
+            }
+            $send[$k] = $v;
+        }
+        foreach (array_merge(TICK_FIELDS, REMOTE_TICKS) as $k) if (is_bool($changes[$k] ?? null)) $send[$k] = $changes[$k];
+        if (!$send) throw new Problem('Nothing has changed.');
+        $a = $this->run(['cmd' => 'set', 'settings' => $send]);
+        if (isset($send['webpass'])) set_own($this->id, ['password' => $send['webpass']]);
+        if (!empty($a['restarting']))
+            return ['restarting' => true, 'message' => "Saved. {$this->name} is restarting with its new connection settings. "
+                . 'If it can\'t reach the broker within 5 minutes, it goes back to the old ones by itself.'];
+        return $this->read() + ['message' => 'Saved.'];
+    }
+
+    public function test_sound()
+    {
+        $this->run(['cmd' => 'test']);
+        return 'Playing test sound.';
+    }
+
+    public function upload($data, $file, callable $progress)
+    {
+        $size = strlen($data);
+        $a = $this->run(['cmd' => 'update', 'size' => $size, 'sha256' => hash('sha256', $data), 'version' => $file['version'], 'board' => $file['board']]);
+        $chunk = (int)($a['chunk'] ?? 0);
+        $window = (int)($a['window'] ?? 0);
+        if ($chunk < 64 || $chunk > 65536 || $window < 1 || $window > 64) throw new Problem("{$this->name} gave an answer this page doesn't understand.");
+        $wanted = null;                          // what the monitor asked for last
+        $at = 0;                                 // what we send next
+        while (true) {
+            $r = $this->answer(60);              // it repeats itself every 3 seconds, so this means it's gone
+            if (!$r) throw new Problem("{$this->name} stopped answering part way through. It keeps its old firmware.");
+            if (!empty($r['done'])) return;
+            if (isset($r['error'])) throw new Problem("{$this->name} stopped the update: {$r['error']}. It keeps its old firmware.");
+            if (!is_int($r['next'] ?? null) || $r['next'] < 0 || $r['next'] > $size) continue;
+            // Being behind what we've sent is normal. Asking for the same place again means the pieces were lost.
+            if ($wanted === null || $r['next'] <= $wanted || $r['next'] > $at) $at = $r['next'];
+            $wanted = $r['next'];
+            $progress((int)($wanted * 100 / $size));
+            for (; $at < min($size, $wanted + $window * $chunk); $at += $chunk)
+                $this->mq->publish("{$this->id}/remote/data", pack('N', $at) . substr($data, $at, $chunk));
+        }
+    }
+}
+
+/** The way to manage this monitor: over MQTT if it listens and we have its key, otherwise its own page. */
+function manage($id, $state, $command = 'settings')
+{
+    $listens = in_array($command, (array)($state['commands'] ?? []), true);
+    return $listens && isset(own($id)['key']) ? new Remote($id) : new MonitorPage($id, $state);
 }
 
 // ---------------------------------------------------------------------------

@@ -80,6 +80,7 @@ input[type=file]{max-width:100%}
 .form{display:grid;gap:14px;margin-top:16px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 fieldset{border:0;border-top:1px solid var(--line);margin:4px 0 0;padding:14px 0 0;display:grid;gap:12px;min-width:0}
+summary{cursor:pointer;font-weight:600;padding:12px 0;border-top:1px solid var(--line)}
 legend{font-weight:600;padding:0 8px 0 0}
 .msg{border-radius:7px;padding:10px 12px;background:var(--bg);margin-top:14px}
 .msg.error{background:var(--bad-bg);border:1px solid var(--bad)}
@@ -150,7 +151,7 @@ async function api(path, body, raw) {
       { method: "POST", headers: { "X-Dashboard": "1", "Content-Type": raw ? "application/octet-stream" : "application/json" }, body: raw ? body : JSON.stringify(body) });
   } catch { throw new Error("Can't reach the dashboard. Is its web server still on?"); }
   let j;
-  try { j = await r.json(); } catch { throw Object.assign(new Error(`The web server had a problem (${r.status}).`), { kind: "server" }); }
+  try { j = await r.json(); } catch { throw new Error(`The web server had a problem (${r.status}).`); }
   if (!r.ok) throw Object.assign(new Error(j.error), { kind: j.kind });
   return j;
 }
@@ -266,6 +267,17 @@ function askPassword(m, why, then) {
   pw.focus();
 }
 
+function askKey(m, why, then) {
+  const key = el("input", { required: true, autocomplete: "off", spellcheck: false });
+  show(m.name, note(why), el("form", { className: "form", onsubmit: async ev => {
+    ev.preventDefault();
+    try { await api("monitor", { id: m.id, key: key.value }); await refresh(); then(); } catch (e) { ev.target.append(note(e.message, true)); }
+  } }, el("label", {}, "Remote key", key),
+    el("p", { className: "soft" }, "The monitor's own settings page shows it once, when remote control is turned on there. If you don't have it, press Turn on under Details while this web server can reach the monitor."),
+    el("div", { className: "buttons", style: "margin:0" }, el("button", { className: "main" }, "Continue"), el("button", { type: "button", onclick: close }, "Cancel"))));
+  key.focus();
+}
+
 async function settings(id, saved) {
   const m = find(id);
   const turn = show(m.name + ": settings", note("Asking the monitor"), closeRow());
@@ -275,10 +287,12 @@ async function settings(id, saved) {
   } catch (e) {
     if (turn !== shown) return;
     if (e.kind === "password") askPassword(m, e.message, () => settings(id));
+    else if (e.kind === "key") askKey(m, e.message, () => settings(id));
     else show(m.name + ": settings", note(e.message, true), closeRow(el("button", { onclick: () => settings(id) }, "Try again")));
   }
 }
 
+const CONNECTION = /^(mq|wg|wifi_)/;
 function settingsForm(m, got) {
   const f = got.fields, boxes = {};
   const box = (k, label, props = {}) => {
@@ -287,7 +301,8 @@ function settingsForm(m, got) {
     boxes[k].value = f[k];                           // after min and max, or a slider clips it to 100
     return el("label", {}, label, boxes[k]);
   };
-  const tick = (k, label) => el("label", { className: "tick" }, boxes[k] = el("input", { type: "checkbox", checked: f[k] }), label);
+  const tick = (k, label) => k in f && el("label", { className: "tick" }, boxes[k] = el("input", { type: "checkbox", checked: f[k] }), label);
+  const remote = got.via === "mqtt", hidden = { type: "password", autocomplete: "new-password" }, port = { type: "number", min: 1, max: 65535, required: true };
   const out = el("div");
   const mg = f.units === "mgdl";
   const send = el("button", { className: "main" }, "Save to monitor");
@@ -305,14 +320,23 @@ function settingsForm(m, got) {
       const v = b.type === "checkbox" ? b.checked : b.value.trim();
       if (v !== f[k]) changes[k] = v;
     }
+    // Wi-Fi needs its name and password together
+    if ("wifi_ssid" in changes || "wifi_pass" in changes) {
+      changes.wifi_ssid = boxes.wifi_ssid.value.trim();
+      changes.wifi_pass = boxes.wifi_pass.value;
+      if (!changes.wifi_pass && !confirm(`Is ${changes.wifi_ssid} an open network with no password? If not, press Cancel and enter its password.`)) return;
+    }
     if (!Object.keys(changes).length) return out.replaceChildren(note("Nothing has changed."));
     if (changes.sound === false && !confirm(`Turn the alarm sound off on ${m.name}? It stays off until someone turns it back on.`)) return;
+    if (Object.keys(changes).some(k => CONNECTION.test(k)) && !confirm(`Change how ${m.name} connects? It restarts, and can't sound alarms until it's back. If it can't reach the broker within 5 minutes, it goes back to the old settings.`)) return;
     const turn = shown;
     send.disabled = true;
     out.replaceChildren(note("Saving"));
     try {
       const after = await api("settings", { id: m.id, changes });
-      if (turn === shown) settings(m.id, after);
+      if (turn !== shown) return;
+      if (after.restarting) show(m.name + ": settings", note(after.message), closeRow());
+      else settings(m.id, after);
     } catch (e) { out.replaceChildren(note(e.message, true)); send.disabled = false; }
   } },
     el("fieldset", {}, el("legend", {}, "Alarms"), tick("sound", "Alarm sound on"),
@@ -326,11 +350,24 @@ function settingsForm(m, got) {
         box("bday", "Day brightness", { type: "range", min: 10, max: 255 }), box("bnight", "Night brightness", { type: "range", min: 1, max: 255 })),
       el("p", { className: "soft" }, "Set both hours the same to turn night dimming off."),
       tick("flip", "Turn screen upside down"), tick("invert", "Invert colours")),
+    remote && el("details", {}, el("summary", {}, "Connection and password"),
+      el("div", { className: "form" },
+        el("p", { className: "soft" }, "The monitor restarts if you change its Wi-Fi, MQTT or VPN. Blank passwords and keys stay as they are."),
+        el("fieldset", {}, el("legend", {}, "Wi-Fi"), box("wifi_ssid", "Network name", { required: true }), box("wifi_pass", "Password", hidden)),
+        el("fieldset", {}, el("legend", {}, "MQTT broker"), box("mqhost", "Address", { required: true }), box("mqport", "Port (not used for wss://)", port),
+          box("mquser", "User name", { autocomplete: "off" }), box("mqpass", "Password", hidden),
+          tick("mqbg", "Include glucose readings"), tick("mqcmd", "Allow restart over MQTT"), tick("mqvpn", "Send only through the WireGuard VPN")),
+        el("fieldset", {}, el("legend", {}, "WireGuard VPN"), tick("wgon", "Use WireGuard VPN"), box("wgpriv", "This monitor's private key", hidden),
+          box("wgaddr", "Monitor tunnel IP"), box("wggw", "Router tunnel IP"), box("wgpub", "Router public key"), box("wghost", "Router address"), box("wgport", "Port", port)),
+        el("fieldset", {}, el("legend", {}, "Its own settings page"), box("webpass", "New password (6 characters or more)", { ...hidden, minLength: 6 })))),
     out, el("div", { className: "buttons", style: "margin:0" }, send, test, el("button", { type: "button", onclick: close }, "Close")));
+  // the browser can't point at a wrong value inside a closed section
+  form.addEventListener("invalid", ev => { const d = ev.target.closest("details"); if (d) d.open = true; }, true);
   const url = pageUrl(m);
   show(m.name + ": settings", got.message && note(got.message),
-    got.open && note(`${m.name} has no password on its settings page, so anyone on the Wi-Fi can change it. Set one on its own page.`, true),
-    form, el("p", { className: "soft", style: "margin-top:14px" }, "Wi-Fi, VPN, MQTT and password settings are on ",
+    got.open && note(`${m.name} has no password on its settings page, so anyone on the Wi-Fi can change it. Set one ${remote ? "under Connection and password" : "on its own page"}.`, true),
+    form, remote ? el("p", { className: "soft", style: "margin-top:14px" }, "Sent encrypted over MQTT.")
+      : el("p", { className: "soft", style: "margin-top:14px" }, "Wi-Fi, VPN, MQTT and password settings are on ",
       url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", style: "color:inherit" }, "its own page") : "its own page", "."));
   dlg.scrollTop = 0;
 }
@@ -383,6 +420,25 @@ function reboot(id) {
     el("p", { style: "margin-top:12px" }, "It can't sound alarms until it's back, usually in less than a minute."), closeRow(go));
 }
 
+// Managing it over MQTT, so the web server doesn't need to reach it
+function remoteControl(m, run) {
+  const on = (m.state.commands || []).includes("settings"), again = () => details(m.id);
+  const v = m.state.version.split(".").map(Number), ready = on || (v[0] - 1 || v[1] || v[2] - 12) >= 0;
+  const b = (text, act) => el("button", { type: "button", onclick: act }, text);
+  const pair = b(m.has_key ? "Make a new key" : "Turn on", () => {
+    if (on && !confirm("This makes a new remote key. Anything using the old one stops working.")) return;
+    run("pair", { id: m.id }, again);
+  });
+  return el("fieldset", { style: "margin-top:20px" }, el("legend", {}, "Remote control over MQTT"),
+    el("p", { className: "soft" }, !ready ? "Needs firmware 1.0.12 or newer on the monitor."
+      : m.has_key && on ? "On. Settings and firmware go over MQTT, encrypted, so this works without the VPN."
+      : m.has_key ? "A key is saved, but the monitor isn't listening. Check that remote control is on there."
+      : "Lets this page change settings and firmware over MQTT, without the VPN. Turn it on while this web server can still reach the monitor directly, or enter the key from the monitor's own page."),
+    ready && el("div", { className: "buttons", style: "margin:0" }, pair,
+      b(m.has_key ? "Enter a different key" : "Enter a key", () => askKey(m, "Enter the remote key for this monitor.", again)),
+      m.has_key && b("Forget key", () => { if (confirm("Forget this monitor's remote key? You'd need to make a new one to use remote control again.")) run("monitor", { id: m.id, forget_key: true }, again); })));
+}
+
 function details(id) {
   const m = find(id);
   const host = el("input", { value: m.own_address, placeholder: m.address || "192.168.88.20" });
@@ -401,6 +457,7 @@ function details(id) {
         if (confirm(`Remove ${m.name} from this page? It comes back if it connects again.`)) run("remove", { id }, close);
       } }, "Remove"),
       el("button", { type: "button", onclick: close }, "Close"))),
+    remoteControl(m, run),
     el("fieldset", { style: "margin-top:20px" }, el("legend", {}, "Everything it sent"),
       el("dl", { style: "margin:0" }, [["topic", m.id], ...Object.entries(m.state)].map(([k, v]) => [el("dt", {}, k),
         el("dd", {}, v !== null && /(_at|_time)$/.test(k) && num(v) ? new Date(v * 1000).toLocaleString() : String(v ?? "-"))]))));
@@ -409,7 +466,8 @@ function details(id) {
 // ---- firmware ----
 let fwSig = "", steps = [], busy = false;
 function drawFirmware() {
-  const file = data.file;
+  const file = data.file, u = data.updating;
+  for (const s of steps) if (s.sending && u && u.run === s.run && u.pct != null) s.text = `Sending over MQTT, ${u.pct}%. Don't unplug it`;
   $("fw").hidden = !data.monitors.length;
   $("fwfile").disabled = busy;
   const match = file ? data.monitors.filter(m => m.state.board === file.board) : [];
@@ -459,18 +517,38 @@ async function updateOne(step, version) {
   tell("Sending. This can take a minute. Don't unplug it");
   await refresh();
   const before = find(step.id);
-  // A web server that gave up waiting (kind "server") may still have sent it all, so let MQTT decide
-  try { await api("update", { id: step.id, version }); } catch (e) { if (e.kind !== "server") throw e; }
+  step.run = String(Math.random()).slice(2);
+  step.sending = true;
+  let via;
+  try { ({ via } = await api("update", { id: step.id, version, run: step.run })); } catch (e) {
+    if (e.kind) throw e;
+    // Only the web server gave up waiting. The dashboard carries on sending, so follow that instead
+    for (;;) {
+      await pause(3000);
+      await refresh();
+      const u = data.updating;
+      if (!fresh && !(u && u.done)) continue;
+      if (!u || u.run !== step.run) throw e;
+      if (u.error) throw new Error(u.error);
+      via = u.via;
+      if (u.done || u.via === "direct" && u.lost) break;
+      if (u.lost) throw new Error("Sending was interrupted. The monitor keeps its old firmware.");
+    }
+  }
+  step.sending = false;
   tell("Restarting");
-  for (const end = Date.now() + 180000; Date.now() < end; await pause(3000)) {
+  // over MQTT the monitor puts off the restart while an alarm is sounding
+  for (const end = Date.now() + (via === "mqtt" ? 900000 : 180000); Date.now() < end; await pause(3000)) {
     await refresh();
     const m = find(step.id);
+    if (via === "mqtt" && m && m.link === "online" && !restarted(before, m))
+      tell(m.state.alarm !== "none" && !m.state.alarm_snoozed ? "Sent. It restarts when its alarm stops" : "Sent. Restarting");
     if (!fresh || !m || m.link !== "online" || !restarted(before, m)) continue;
     if (m.state.version !== version) throw new Error(`It restarted but is still on ${m.state.version}.`);
     step.result = "done";
     return tell(`Now on ${version}`);
   }
-  throw new Error("The monitor hasn't come back on MQTT with the new version. Check its screen.");
+  throw new Error("It was sent, but the monitor hasn't come back on MQTT with the new version. Check its screen.");
 }
 $("fwbtn").addEventListener("click", async () => {
   const ids = chosen(), v = data.file.version;
