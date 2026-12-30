@@ -52,7 +52,7 @@ Sketch → Export Compiled Binary. In the sketch folder a `build` folder appears
 See **MIKROTIK-WIREGUARD.md**.
 
 ## MQTT status messages
-The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**.
+The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**. If you allow it there, you can also restart the monitor, change its settings and update its firmware through the broker, without a VPN.
 
 ## One page for several monitors
 The `dashboard` folder is a small web page that shows every monitor's state from MQTT, and changes their settings and updates their firmware from one place. It runs on a home web server with PHP, not on the monitor. See **dashboard/README.md**.
