@@ -1,3 +1,5 @@
 build/
 *.bin
 .DS_Store
+dashboard/data/*
+!dashboard/data/.htaccess

@@ -25,6 +25,7 @@ rely on it to wake them for a low. Treat every change with that in mind.
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
 | `MQTT.md` | MQTT set-up, topics and fields |
 | `MQTT-REMOTE.md` | Message format for remote control, shared with the web page |
+| `dashboard/` | Web page for all the monitors, run on a home web server (plain PHP 7.4+, no database, `openssl` for WSS and remote control; nothing runs between page requests, so state comes from the broker's kept messages) |
 
 ## Hardware (don't change without a reason)
 
@@ -110,6 +111,17 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   `restartNow()`, never `ESP.restart()`, or new firmware is thrown away. A
   new connection setting must go into all four of `getConnection`,
   `putConnection`, `copyConnection` and `sameConnection`.
+- **Dashboard** (`dashboard/`): reads state from MQTT. Settings and firmware go
+  over MQTT (class `Remote`, AES-256-GCM with a key per monitor) when a key is saved
+  and the state message's `commands` list contains `settings` or `update`,
+  otherwise over HTTP through the monitor's settings page. Keep both ways working.
+  `reboot` goes to `<topic>/command`, only when `commands` contains it. Nothing it
+  sends is retained. Keys and passwords never go to the browser. The broker address is
+  read the same way in both places: a plain host, or `wss://host[:port][/path]`
+  with 443 and `/mqtt` as defaults. It depends on the `/save` form's field names, the
+  "Sends to <b>topic/state</b>" line (how it checks it has the right monitor),
+  `class=ok` messages, and the "Running version <b>" text (how it reads a
+  firmware file's version). Change those in both places.
 - **Night mode**: dims between the configured hours; a tap wakes it for
   `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
 

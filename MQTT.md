@@ -135,6 +135,8 @@ topic write nightscout-monitor/+/remote
 topic write nightscout-monitor/+/remote/data
 ```
 
+To see and manage several monitors on one web page, see `dashboard/README.md`.
+
 ## The MQ icon
 While MQTT is turned on, the top of the screen shows **MQ**: solid green when
 connected to the broker, grey outline when not.
