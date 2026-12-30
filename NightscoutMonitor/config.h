@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.12"
+#define FW_VERSION       "1.0.13"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -87,10 +87,10 @@
 #define LONG_PRESS_MS      3000
 
 // ---- Defaults used before setup (all in mg/dL) ----------------------------
-#define DEFAULT_URGENT_LOW   55    // 3.0 mmol/L
-#define DEFAULT_LOW          70    // 3.9 mmol/L
-#define DEFAULT_HIGH         180   // 10.0 mmol/L
-#define DEFAULT_URGENT_HIGH  250   // 13.9 mmol/L
+#define DEFAULT_URGENT_LOW   56    // 3.1 mmol/L
+#define DEFAULT_LOW          77    // 4.3 mmol/L
+#define DEFAULT_HIGH         288   // 16.0 mmol/L
+#define DEFAULT_URGENT_HIGH  305   // 16.9 mmol/L
 #define DEFAULT_MMOL         true
 
 // ---- Alarm sound (how often each alarm repeats until snoozed, seconds) ----
