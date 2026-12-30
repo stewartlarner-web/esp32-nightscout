@@ -3,6 +3,13 @@
 The firmware version is `FW_VERSION` in `NightscoutMonitor/config.h`. It is
 shown at start-up, on the Info screen (tap twice) and on the settings page.
 
+## 1.0.13 - 2026-12-30
+- New built-in alarm levels, in mmol/L: urgent low 3.1, low 4.3, high 16.0 and
+  urgent high 16.9 (they were 3.0, 3.9, 10.0 and 13.9). A new or wiped monitor
+  starts with these. They can still be changed on the settings page.
+- A monitor that is already set up keeps the levels saved on it.
+- Compiled for both boards; untested on hardware.
+
 ## 1.0.12 - 2026-12-28
 - New *Remote control over MQTT* on the settings page, off to begin with. The
   web page can then change every setting, play the test sound and install new
