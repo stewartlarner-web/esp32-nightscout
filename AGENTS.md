@@ -17,12 +17,14 @@ rely on it to wake them for a low. Treat every change with that in mind.
 |---|---|
 | `NightscoutMonitor/NightscoutMonitor.ino` | Empty on purpose; the Arduino IDE needs it to open the sketch |
 | `NightscoutMonitor/NightscoutMonitor_main.cpp` | All of the code |
-| `NightscoutMonitor/mqtt.h` | Send-only MQTT client (no Arduino code in it, so it can be tested on a PC against mosquitto) |
+| `NightscoutMonitor/mqtt.h` | MQTT client, plain or over a secure WebSocket (no Arduino code in it, so it can be tested on a PC against mosquitto) |
+| `NightscoutMonitor/mqtt_remote.h` | Settings and firmware over MQTT: encryption and message handling (no Arduino code either) |
 | `NightscoutMonitor/config.h` | Pins, timings, defaults, compile-time switches |
 | `TFT_eSPI_User_Setup/User_Setup.h` | Screen setup the user copies into the TFT_eSPI library |
 | `README.md` | Install and use instructions for the user |
 | `MIKROTIK-WIREGUARD.md` | Remote access setup on the user's MikroTik router |
 | `MQTT.md` | MQTT set-up, topics and fields |
+| `MQTT-REMOTE.md` | Message format for remote control, shared with the web page |
 
 ## Hardware (don't change without a reason)
 
@@ -91,9 +93,23 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   turns the sound off or on. It must always show when the sound is off. A tap
   during an alarm snoozes, wherever it lands; it never turns the sound off.
 - **MQTT** (from 1.0.7): all network work stays in `mqttTask`; `loop()` only
-  builds the message. Send-only: don't subscribe or add remote commands
-  without the user asking. With "only through the VPN" ticked it must never
-  fall back to plain Wi-Fi. Don't rename the JSON fields listed in `MQTT.md`.
+  builds the message. `reboot` on `<topic>/command` is off
+  by default, needs a login, is never obeyed if retained, and is allowed during
+  alarms because the user asked. With "only through the VPN" ticked it must never
+  fall back to plain Wi-Fi. WSS
+  checks the certificate, and gives its memory back if Nightscout is short of
+  it. Don't rename the JSON fields listed in `MQTT.md`.
+- **Remote control over MQTT** (from 1.0.12, asked for by the user so the VPN isn't
+  needed): `MQTT-REMOTE.md` is the format; the web page depends on it, so don't
+  change it without a new version number. It needs the monitor's own key, a settings page
+  password and an MQTT login. Secrets are never sent back. `mqttTask` decrypts
+  and writes firmware; only `loop()` touches `cfg`. Check a whole request before
+  changing anything.
+- **Undoing what doesn't work** (from 1.0.12): new firmware isn't accepted until
+  `fwKeep()`, and new connection settings not until `trialClear()`. Restart with
+  `restartNow()`, never `ESP.restart()`, or new firmware is thrown away. A
+  new connection setting must go into all four of `getConnection`,
+  `putConnection`, `copyConnection` and `sameConnection`.
 - **Night mode**: dims between the configured hours; a tap wakes it for
   `WAKE_SECONDS`; an active alarm always turns the backlight and LED back on.
 
@@ -113,6 +129,7 @@ automatically when the build target is ESP32-S3 (`BOARD_WAVESHARE_S3` in
   home network (WireGuard or anything added later). Don't add a remote feature
   that works with a blank password, and don't log or show secrets (tokens, API
   secret, WireGuard keys, the MQTT password, the page password).
+  The one exception is the remote control key, shown once when it is made.
 - Escape user values put into HTML (`htmlEsc`).
 - The Nightscout connection is TLS without certificate checks. Don't claim it's
   verified.

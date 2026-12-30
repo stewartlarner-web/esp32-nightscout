@@ -52,7 +52,7 @@ Sketch → Export Compiled Binary. In the sketch folder a `build` folder appears
 See **MIKROTIK-WIREGUARD.md**.
 
 ## MQTT status messages
-The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**.
+The monitor can send its status (muted, uptime, alarm, reading, Wi-Fi and so on) to an MQTT broker. No extra library is needed. See **MQTT.md**. If you allow it there, you can also restart the monitor, change its settings and update its firmware through the broker, without a VPN.
 
 ## 5. First-time setup
 Either **tap the screen** to choose your Wi-Fi on the monitor itself (you'll be asked to tap three crosses once, to calibrate the touch screen), or join the **Nightscout-Monitor** Wi-Fi on your phone and fill in the page that opens (or go to 192.168.4.1).

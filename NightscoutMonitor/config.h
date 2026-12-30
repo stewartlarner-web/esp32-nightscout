@@ -2,7 +2,7 @@
 
 // Firmware version. Goes up by one (1.0.1, 1.0.2, ...) with every release;
 // shown on the Info screen, the settings page and the serial log.
-#define FW_VERSION       "1.0.9"
+#define FW_VERSION       "1.0.12"
 // ---------------------------------------------------------------------------
 //  Hardware + behaviour settings.
 //  Nightscout URL, token, units and alarm levels are NOT set here - they are
@@ -120,3 +120,15 @@
 // Switched on and set up on the settings page. Changes to the sound, alarm or
 // reading are sent straight away; everything else goes this often.
 #define MQTT_INTERVAL_MS     60000UL
+// MQTT over WSS keeps an encrypted connection open, which takes about 45 KB.
+// Nightscout needs as much again for each check, so WSS only connects with
+// this much memory free, and gives way if less than the second figure is left.
+#define WSS_START_HEAP       110000
+#define WSS_KEEP_HEAP        60000
+#define WSS_BACKOFF_MS       300000UL   // then waits this long before trying again
+
+// ---- Undoing remote changes that don't work ----------------------------------
+// Counted from the restart. New connection settings must reach the broker, and
+// new firmware must do what the old version could, or the monitor goes back.
+#define SETTINGS_TRIAL_MS    300000UL
+#define FIRMWARE_TRIAL_MS    600000UL
